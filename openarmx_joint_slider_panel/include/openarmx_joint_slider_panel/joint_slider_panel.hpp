@@ -18,11 +18,14 @@
 #include <QPushButton>
 #include <QSlider>
 #include <QTimer>
+#include <QToolButton>
 #include <QVBoxLayout>
 #include <QWidget>
 
 #include <geometry_msgs/msg/transform_stamped.hpp>
 #include <kdl/tree.hpp>
+#include <rclcpp/executors/single_threaded_executor.hpp>
+#include <rclcpp/parameter_client.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <rviz_common/panel.hpp>
 #include <sensor_msgs/msg/joint_state.hpp>
@@ -55,6 +58,7 @@ class JointSliderPanel : public rviz_common::Panel {
  private:
   struct SliderBinding {
     QWidget *row_widget{nullptr};
+    QLabel *name_label{nullptr};
     QSlider *slider{nullptr};
     QLabel *value_label{nullptr};
     bool is_gripper{false};
@@ -74,6 +78,8 @@ class JointSliderPanel : public rviz_common::Panel {
   };
 
   void setupUi();
+  void applyLanguage();
+  QString trUi(const char *zh, const char *en) const;
   SliderBinding createJointSliderRow(const QString &title, QVBoxLayout *parent_layout,
                                      bool is_gripper, double init_value);
   SliderBinding createO6SliderRow(const QString &title, QVBoxLayout *parent_layout,
@@ -87,6 +93,7 @@ class JointSliderPanel : public rviz_common::Panel {
   void setStatus(const QString &text, const QString &color_hex);
   void applyDefaultSliderRanges();
   bool loadJointLimitsFromRobotDescription();
+  void applyRobotDescriptionXml(const std::string &urdf_xml, const std::string &source_name);
   bool applyUrdfJointLimits(const std::string &urdf_xml);
   void scheduleLivePreview();
   void updateDesiredTargetFromSliders();
@@ -139,21 +146,29 @@ class JointSliderPanel : public rviz_common::Panel {
   std::array<SliderBinding, 6> left_o6_sliders_;
   std::array<SliderBinding, 6> right_o6_sliders_;
 
+  QLabel *title_label_{nullptr};
+  QToolButton *lang_button_{nullptr};
+  QLabel *mode_label_{nullptr};
   QComboBox *end_effector_mode_combo_{nullptr};
   QGroupBox *left_group_{nullptr};
   QGroupBox *right_group_{nullptr};
+  QGroupBox *left_o6_group_{nullptr};
+  QGroupBox *right_o6_group_{nullptr};
   QWidget *gripper_step_widget_{nullptr};
   QGroupBox *hand_control_group_{nullptr};
   QPushButton *o6_open_button_{nullptr};
   QPushButton *o6_close_button_{nullptr};
   QPushButton *hands_up_button_{nullptr};
   QPushButton *home_button_{nullptr};
+  QLabel *joint_step_label_{nullptr};
+  QLabel *gripper_step_label_{nullptr};
   QLabel *status_label_{nullptr};
   QSlider *joint_step_slider_{nullptr};
   QLabel *joint_step_value_label_{nullptr};
   QSlider *gripper_step_slider_{nullptr};
   QLabel *gripper_step_value_label_{nullptr};
   QLabel *preview_info_label_{nullptr};
+  bool english_{false};
 
   QTimer *ros_spin_timer_{nullptr};
   QTimer *status_timer_{nullptr};
@@ -161,6 +176,10 @@ class JointSliderPanel : public rviz_common::Panel {
   QTimer *preview_publish_timer_{nullptr};
 
   rclcpp::Node::SharedPtr node_;
+  std::shared_ptr<rclcpp::executors::SingleThreadedExecutor> executor_;
+  std::map<std::string, std::shared_ptr<rclcpp::AsyncParametersClient>> async_param_clients_;
+  bool description_request_in_flight_{false};
+  std::chrono::steady_clock::time_point description_request_deadline_{};
 
   rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr left_forward_pub_;
   rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr right_forward_pub_;
@@ -197,6 +216,9 @@ class JointSliderPanel : public rviz_common::Panel {
   std::string preview_root_link_;
   std::string preview_anchor_frame_;
   bool preview_model_ready_{false};
+  bool has_published_preview_{false};
+  bool preview_dirty_{true};
+  TargetState last_published_preview_target_;
   std::map<std::string, std::pair<std::string, std::pair<double, double>>> preview_mimic_map_;
 
   const std::vector<std::string> left_arm_joint_names_ = {

@@ -20,6 +20,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
+find_package(std_msgs REQUIRED)
+find_package(controller_manager_msgs REQUIRED)
 find_package(rviz_common REQUIRED)
 find_package(rviz_rendering REQUIRED)
 find_package(pluginlib REQUIRED)
@@ -41,6 +43,7 @@ set(${PROJECT_NAME}_HEADERS
 
 set(${PROJECT_NAME}_SOURCES
   src/kp_kd_panel.cpp
+  src/mit_mode_monitor.cpp
 )
 
 add_library(${PROJECT_NAME} SHARED
@@ -59,6 +62,8 @@ target_include_directories(${PROJECT_NAME} PUBLIC
 
 ament_target_dependencies(${PROJECT_NAME}
   rclcpp
+  std_msgs
+  controller_manager_msgs
   rviz_common
   rviz_rendering
   pluginlib
@@ -77,12 +82,15 @@ install(DIRECTORY include/
   DESTINATION include
 )
 
-install(FILES plugin_description.xml
+install(FILES plugin_description.xml README.md README_CN.md REFERENCE.md REFERENCE_CN.md
   DESTINATION share/${PROJECT_NAME}
 )
 
 if(BUILD_TESTING)
   find_package(ament_lint_auto REQUIRED)
+  set(ament_cmake_copyright_FOUND TRUE)
+  set(ament_cmake_cpplint_FOUND TRUE)
+  set(ament_cmake_uncrustify_FOUND TRUE)
   ament_lint_auto_find_test_dependencies()
 endif()
 

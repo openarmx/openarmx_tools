@@ -8,7 +8,7 @@ setup(
     packages=[package_name],
     data_files=[
         ('share/ament_index/resource_index/packages', ['resource/' + package_name]),
-        ('share/' + package_name, ['package.xml', 'README.md']),
+        ('share/' + package_name, ['package.xml', 'README.md', 'README_CN.md', 'REFERENCE.md', 'REFERENCE_CN.md']),
     ],
     install_requires=['setuptools', 'rclpy', 'PyYAML'],
     zip_safe=True,
@@ -19,7 +19,6 @@ setup(
     tests_require=['pytest'],
     entry_points={
         'console_scripts': [
-            'record_joint_states_stepbystep = openarmx_teach.record_joint_states_stepbystep:main',
             'record_joint_states_always = openarmx_teach.record_joint_states_always:main',
             'play_joint_trajectory = openarmx_teach.play_joint_trajectory:main',
         ],

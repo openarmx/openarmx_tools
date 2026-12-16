@@ -1,0 +1,8 @@
+<library path="openarmx_motor_load_panel">
+  <class
+    name="openarmx_motor_load_panel/MotorLoadPanel"
+    type="openarmx_motor_load_panel::MotorLoadPanel"
+    base_class_type="rviz_common::Panel">
+    <description>OpenArmX 双臂 16 电机实时扭矩负载条。</description>
+  </class>
+</library>

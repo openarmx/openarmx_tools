@@ -1,0 +1,7 @@
+<library path="openarmx_cartesian_trajectory_panel">
+  <class name="openarmx_cartesian_trajectory_panel/CartesianTrajectoryPanel"
+         type="openarmx_cartesian_trajectory_panel::CartesianTrajectoryPanel"
+         base_class_type="rviz_common::Panel">
+    <description>OpenArmX TF-based Cartesian trajectory editor and CTC action client.</description>
+  </class>
+</library>

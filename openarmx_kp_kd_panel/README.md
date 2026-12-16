@@ -1,93 +1,70 @@
-# OpenArmX KP/KD Panel
+# openarmx_kp_kd_panel
 
-English | [简体中文](README_CN.md)
+[中文版](README_CN.md) | [Technical Reference (EN)](REFERENCE.md) | [技术详解 (CN)](REFERENCE_CN.md)
 
-### Overview
-`openarmx_kp_kd_panel` is an RViz2 panel plugin that lets you tune KP (stiffness) and KD (damping) for 8 joints (7 arm joints + gripper) in real time. Slider values are automatically mapped to each motor’s valid range and applied through ROS 2 parameter services.
+**Version**: `V6.1`
 
-### Highlights
-- Grouped sliders: arm (Joint 1–7) and gripper (Joint 8) each have KP/KD sliders and “Reset to default” buttons
-- Auto range mapping: RS04/RS03/RS00 limits are handled for you
-- Multi-arm control: choose Right, Left, or Both; connects to `/openarmx_right_hardware_params` and `/openarmx_left_hardware_params`
-- Live status: connection state, simulation detection, and apply results shown inline
-- Config persistence: sliders and mode are stored in the RViz config
-- UI-friendly: scrollable layout, color-coded status, compact hints
+## Package Overview
 
-### Motor ranges
-| Joints | Motor | KP range | KD range |
+`openarmx_kp_kd_panel` is an RViz2 plugin (`openarmx_kp_kd_panel/KpKdPanel`) for runtime proportional scaling of MIT stiffness (`Kp`) and damping (`Kd`) gains on OpenArmX arms (J1–J7) and decoupled grippers (J8). It enforces strict MIT-mode gating before enabling controls, performs atomic parameter updates with readback validation, and verifies active real-time controller diagnostics. All updates are runtime-only and do not write to motor Flash memory.
+
+## Key Capabilities
+
+- **Single-Page Proportional Gain Sliders**: Independent percentage sliders for Arm KP (`0–250%`), Arm KD (`0–200%`), Gripper KP (`0–250%`), and Gripper KD (`0–200%`), each with a one-click reset-to-100% button and live mapped joint values.
+- **Aligned Nominal Defaults (100%)**:
+  - **Arm J1–J4 (`OB04` / `OB03`)**: `Kp = 150.0`; `Kd = 15.0` (J1/J2/J4), `20.0` (J3).
+  - **Arm J5–J7 (`OB00`)**: `Kp = 50.0`; `Kd = 2.5`.
+  - **Gripper J8 (`OB00`)**: `Kp = 50.0`; `Kd = 2.5`.
+- **Strict MIT Mode Interlock (`MitModeMonitor`)**: Continuously inspects `controller_manager/list_controllers` and hardware/controller diagnostics; automatically disables all controls whenever CSP, Speed, mixed/conflicting, or stale states are detected.
+- **Multi-Controller Synchronization**: Automatically detects enhanced MIT controllers vs. legacy hardware parameter nodes, synchronizing gains across `{left,right}_forward_position_controller`, `{left,right}_cartesian_controller`, `{left,right}_mit_joint_trajectory_controller`, `{left,right}_mit_cartesian_trajectory_controller`, and decoupled `openarmx_{left,right}_gripper_hardware_params`.
+- **Namespace Support & Persistence**: Supports custom ROS namespaces and persists slider percentages, target arm selection, and namespace in `.rviz` files.
+
+## Quick Start
+
+### 1. Build
+
+```bash
+source /opt/ros/humble/setup.bash
+colcon build --packages-select openarmx_kp_kd_panel --parallel-workers 2
+source install/setup.bash
+```
+
+### 2. Prerequisites
+
+Launch OpenArmX in **MIT** control mode (single-arm or bimanual). In CSP or Speed mode, the panel remains locked with an amber mode banner.
+
+### 3. Load in RViz2
+
+1. Open RViz2.
+2. Select **Panels → Add New Panel**.
+3. Choose **`openarmx_kp_kd_panel/KpKdPanel`** and click **OK**.
+4. Confirm the mode banner indicates MIT mode is allowed, select `Right`, `Left`, or `Both` arms, adjust sliders as needed, and click **Apply KP/KD to All Joints**.
+
+## Key Controls & Nominal Reference
+
+| Control / Setting | Range / Options | Default | Mapped 100% Values |
 | --- | --- | --- | --- |
-| Joint 1–2 | RS04 | 0–5000 | 0–100 |
-| Joint 3–4 | RS03 | 0–5000 | 0–100 |
-| Joint 5–8 | RS00 | 0–500  | 0–5 |
+| Target Arm | `Right` / `Left` / `Both` | `Both` | — |
+| ROS Namespace | Optional prefix string | Empty | Applied to controller manager, parameter clients, and diagnostics |
+| Arm KP | `0–250%` | `100%` | J1–J4: `150.0` (`OB04`/`OB03`), J5–J7: `50.0` (`OB00`) |
+| Arm KD | `0–200%` | `100%` | J1/J2/J4: `15.0`, J3: `20.0`, J5–J7: `2.5` |
+| Gripper KP | `0–250%` | `100%` | J8: `50.0` (`OB00`) |
+| Gripper KD | `0–200%` | `100%` | J8: `2.5` (`OB00`) |
 
-Slider ranges: arm KP 0–1000, arm KD 0–100; gripper KP 0–1000, gripper KD 0–100. The panel shows mapped numeric values in real time.
-
-### Default values (Reset buttons)
-- Arm KP: 10  → RS04/RS03=50.0, RS00=5.0
-- Arm KD: 3   → RS04/RS03=3.0, RS00=0.15
-- Gripper KP: 100 → RS00=50.0
-- Gripper KD: 50  → RS00=2.5
-
-### Build & install
-Standard ROS 2 ament package depending on `rclcpp`, `rviz_common`, `rviz_rendering`, `pluginlib`, `Qt5 Widgets`. Build inside your workspace:
-```bash
-colcon build --packages-select openarmx_kp_kd_panel
-```
-Source the workspace (e.g., `source install/setup.bash`) and load the plugin in RViz.
-
-### How to use
-1) **Ensure hardware nodes are running**  
-   - Right arm: `/openarmx_right_hardware_params`  
-   - Left arm: `/openarmx_left_hardware_params`  
-   The panel reports connected/partially connected/disconnected.
-2) **Add the panel in RViz**: `Panels` → `Add New Panel` → `openarmx_kp_kd_panel` → `KpKdPanel`.
-3) **Pick control mode**: Right / Left / Both. Mode changes re-check the parameter services.
-4) **Adjust sliders & observe mapped values** shown above each group.
-5) **Apply**: click “Apply KP/KD to all joints” to send all 8 parameters at once. Status colors indicate success/failure/waiting.
-6) **Simulation detection**: if `fake_hardware` is detected (controller_manager without *_hardware_params), the apply button is disabled and a warning is shown.
-
-### Safety notes
-- Increase KP/KD gradually to avoid vibration and noise
-- Both-arms mode sends the same slider values to left and right
-- Apply is blocked when parameter services are unreachable; a dialog explains the issue
-
-### CLI equivalents
-```bash
-# Set Joint1 KP to 100 (right arm example)
-ros2 param set /openarmx_right_hardware_params kp_joint1 100.0
-
-# Inspect all right-arm parameters
-ros2 param list /openarmx_right_hardware_params
-```
-
-## Author
-
-- **Wei Lindong** (魏林栋)
-- Company: Chengdu Changshu Robot Co., Ltd. (成都长数机器人有限公司)
-- Website: https://openarmx.com/
-
-## Version
-
-v2.0.0
-
-## License
-
-This work is licensed under the Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International License (CC BY-NC-SA 4.0).
-
-Copyright (c) 2026 Chengdu Changshu Robot Co., Ltd. (成都长数机器人有限公司)
-
-For more details, see the [LICENSE](LICENSE) file or visit: http://creativecommons.org/licenses/by-nc-sa/4.0/
+For the complete MIT mode gating matrix, 5-phase atomic apply protocol, ROS 2 interfaces, and automated GTest suite, see [REFERENCE.md](REFERENCE.md).
 
 ---
 
 ## 📞 Contact Us
 
-### Chengdu Changshu Robot Co., Ltd.
+### Chengdu Changshu Robotics Co., Ltd.
+**成都长数机器人有限公司**
 
-| Contact           | Information                                                                                                  |
-| ----------------- | ------------------------------------------------------------------------------------------------------------ |
-| 📧 Email          | [openarmrobot@gmail.com](mailto:openarmrobot@gmail.com)                                                      |
-| 📱 Phone / WeChat | +86-17746530375                                                                                              |
-| 🌐 Website        | [https://openarmx.com/](https://openarmx.com/)                                                               |
-| 📍 Address        | Huacheng Machinery Plant, No.11 Xinye 8th Street, West Area, Tianjin Economic-Technological Development Area |
-| 👤 Contact Person | Mr. Wang                                                                                                     |
+| Contact | Information |
+|---------|-------------|
+| 📧 Email | openarmrobot@gmail.com |
+| 📱 Phone / WeChat | +86-17746530375 |
+| 🌐 Website | https://openarmx.com/ |
+| 🌐 Documentation | http://docs.openarmx.com/ |
+| 📍 Address | Daochao Robotics Experience Base (Tomorrow City), Tianjin Humanoid Robot Center, Xiqing District, Tianjin, China |
+| 👤 Contact | Mr. Wang |

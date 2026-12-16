@@ -1,0 +1,15 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>openarmx_jog_interlock</name>
+  <version>0.1.0</version>
+  <description>Shared Cartesian jog math, command activity and local ownership for OpenArmX jog clients</description>
+  <maintainer email="openarmrobot@gmail.com">OpenArmX</maintainer>
+  <license>CC-BY-NC-SA-4.0</license>
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <depend>rclcpp</depend>
+  <depend>geometry_msgs</depend>
+  <depend>std_msgs</depend>
+  <depend>tf2</depend>
+  <test_depend>ament_cmake_gtest</test_depend>
+  <export><build_type>ament_cmake</build_type></export>
+</package>

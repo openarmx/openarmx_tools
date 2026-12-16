@@ -138,6 +138,10 @@ class _TrajectoryActionClient:
             self.node.get_logger().info(f'Goal accepted by {self.action_name}!')
             result_future = goal_handle.get_result_async()
             result = await _wait_for_rclpy_future(result_future)
+            if trajectory.points:
+                last_t = trajectory.points[-1].time_from_start
+                final_time = float(last_t.sec) + float(last_t.nanosec) / 1e9
+                self._latest_feedback_time = max(self._latest_feedback_time, final_time)
             self.node.get_logger().info(f'{self.action_name} result: {result.result.error_string}')
             return result.result.error_code == 0
         else:
@@ -267,7 +271,7 @@ class _GripperActionClient:
                             continue
                     progresses = [p for p in progresses if p is not None]
                 if sync_feedback and progresses:
-                    current_progress = max(progresses)  # use max so we wait for slowest arm (safer for dual-arm)
+                    current_progress = min(progresses)  # use min so we wait for slowest arm (safer for dual-arm)
                     # Update stall watchdog bookkeeping
                     if current_progress > last_feedback_progress + 1e-9:
                         last_feedback_progress = current_progress
@@ -376,7 +380,7 @@ class _GripperTopicPublisher:
                             continue
                     progresses = [p for p in progresses if p is not None]
                 if sync_feedback and progresses:
-                    current_progress = max(progresses)
+                    current_progress = min(progresses)
                     if current_progress > last_feedback_progress + 1e-9:
                         last_feedback_progress = current_progress
                         last_feedback_wall_time = now
@@ -436,17 +440,17 @@ class TrajectoryPlayer(Node):
     def add_gripper_publisher(self, name: str, topic_name: str) -> None:
         self._gripper_clients[name] = _GripperTopicPublisher(topic_name, self)
 
-    async def play_all_joints_async(self, joint_names: List[str], points: List[Dict], rate_scale: float = 1.0) -> None:
+    async def play_all_joints_async(self, joint_names: List[str], points: List[Dict], rate_scale: float = 1.0) -> bool:
         """Play trajectory using all available action clients simultaneously."""
         if not self._trajectory_clients and not self._gripper_clients:
             self.get_logger().error('No action clients configured')
-            return
+            return False
 
-        # Auto-group joints by name patterns
-        left_arm_joints = [j for j in joint_names if j.startswith('openarmx_left_joint')]
-        right_arm_joints = [j for j in joint_names if j.startswith('openarmx_right_joint')]
-        left_gripper_joints = [j for j in joint_names if j.startswith('openarmx_left_finger')]
-        right_gripper_joints = [j for j in joint_names if j.startswith('openarmx_right_finger')]
+        # Auto-group joints by canonical order (joint1..joint7)
+        left_arm_joints = [f'openarmx_left_joint{i}' for i in range(1, 8) if f'openarmx_left_joint{i}' in joint_names]
+        right_arm_joints = [f'openarmx_right_joint{i}' for i in range(1, 8) if f'openarmx_right_joint{i}' in joint_names]
+        left_gripper_joints = sorted(j for j in joint_names if j.startswith('openarmx_left_finger'))
+        right_gripper_joints = sorted(j for j in joint_names if j.startswith('openarmx_right_finger'))
 
         tasks = []
 
@@ -490,21 +494,25 @@ class TrajectoryPlayer(Node):
 
         if not tasks:
             self.get_logger().error('No valid joint groups found for available controllers')
-            return
+            return False
 
         # Execute all tasks simultaneously
         self.get_logger().info(f'Starting simultaneous execution of {len(tasks)} controllers...')
         results = await asyncio.gather(*[task for _, task in tasks], return_exceptions=True)
-        
+
         # Report results
+        all_ok = True
         for i, (controller_name, _) in enumerate(tasks):
             result = results[i]
             if isinstance(result, Exception):
+                all_ok = False
                 self.get_logger().error(f'{controller_name}: Exception - {result}')
             elif result:
                 self.get_logger().info(f'{controller_name}: SUCCESS')
             else:
+                all_ok = False
                 self.get_logger().error(f'{controller_name}: FAILED')
+        return all_ok
 
     def play_single_controller(self, controller_name: str, joint_names: List[str], points: List[Dict], rate_scale: float = 1.0) -> bool:
         """Play trajectory using a single controller."""
@@ -543,6 +551,8 @@ def main() -> None:
     parser.add_argument('--all-joints', action='store_true', help='Play all joints using multiple controllers simultaneously')
     parser.add_argument('--sync-feedback', action='store_true', help='Use arm trajectory feedback time to trigger gripper goals')
     parser.add_argument('--sync-margin', type=float, default=0.0, help='Advance gripper goals when feedback_time + margin >= goal time')
+    parser.add_argument('--gripper-mode', choices=['auto', 'action', 'topic'], default='auto',
+                        help='Gripper interface mode: auto (action without prefix, topic with prefix), action, or topic')
     parser.add_argument('--arm-prefix', type=str, nargs='+', default=[''], help='Namespace prefix(es) for target robot(s). Use multiple to broadcast to several robots simultaneously (e.g. --arm-prefix robot1 robot2). Leave empty for single robot without namespace.')
     args = parser.parse_args()
 
@@ -589,6 +599,7 @@ def main() -> None:
     # Deduplicate and normalize prefixes
     prefixes = list(dict.fromkeys(normalize_prefix(p) for p in args.arm_prefix))
 
+    exit_code = 0
     try:
         if args.action:
             # Single-action mode: only makes sense for one prefix
@@ -606,6 +617,8 @@ def main() -> None:
             success = player.play_single_controller('single', joint_names, points, rate_scale=args.rate_scale)
             print("Trajectory execution completed successfully!" if success else "Trajectory execution failed")
             player.shutdown()
+            if not success:
+                exit_code = 1
         else:
             # Multi-robot broadcast mode: one TrajectoryPlayer with all robots' controllers registered
             player = TrajectoryPlayer(sync_feedback=args.sync_feedback, sync_margin=args.sync_margin)
@@ -618,7 +631,8 @@ def main() -> None:
                 player.add_trajectory_client(
                     f'{tag}_right_arm',
                     f'{prefix}/right_joint_trajectory_controller/follow_joint_trajectory')
-                if prefix:
+                use_topic_gripper = (args.gripper_mode == 'topic') or (args.gripper_mode == 'auto' and bool(prefix))
+                if use_topic_gripper:
                     player.add_gripper_publisher(
                         f'{tag}_left_gripper',
                         f'{prefix}/left_gripper_controller/commands')
@@ -628,26 +642,31 @@ def main() -> None:
                 else:
                     player.add_gripper_client(
                         f'{tag}_left_gripper',
-                        '/left_gripper_controller/gripper_cmd')
+                        f'{prefix}/left_gripper_controller/gripper_cmd')
                     player.add_gripper_client(
                         f'{tag}_right_gripper',
-                        '/right_gripper_controller/gripper_cmd')
+                        f'{prefix}/right_gripper_controller/gripper_cmd')
 
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
             try:
-                loop.run_until_complete(
+                success = loop.run_until_complete(
                     player.play_all_joints_async(joint_names, points, rate_scale=args.rate_scale))
-                print("All trajectories completed!")
+                print("All trajectories completed!" if success else "One or more trajectories failed")
+                if not success:
+                    exit_code = 1
             finally:
                 loop.close()
 
             player.shutdown()
 
     except Exception as e:
-        print(f"Error during execution: {e}")
+        print(f"Error during execution: {e}", file=sys.stderr)
+        exit_code = 1
     finally:
         rclpy.shutdown()
+    if exit_code != 0:
+        sys.exit(exit_code)
 
 
 if __name__ == '__main__':

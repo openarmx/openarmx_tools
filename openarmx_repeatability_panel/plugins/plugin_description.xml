@@ -1,0 +1,5 @@
+<library path="openarmx_repeatability_panel">
+  <class name="openarmx_repeatability_panel/RepeatabilityPanel" type="openarmx_repeatability_panel::RepeatabilityPanel" base_class_type="rviz_common::Panel">
+    <description>Capture joint poses and run repeatability sequences through CSP JointTrajectoryControllers.</description>
+  </class>
+</library>

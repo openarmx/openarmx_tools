@@ -14,10 +14,17 @@
 #ifndef openarmx_gripper_panel__GRIPPER_PANEL_HPP_
 #define openarmx_gripper_panel__GRIPPER_PANEL_HPP_
 
+#include <cstdint>
+#include <memory>
+#include <string>
+
+#include <rclcpp/executors/single_threaded_executor.hpp>
 #include <rclcpp/rclcpp.hpp>
+#include <openarmx_jog_interlock/channel.hpp>
 #include <rclcpp_action/rclcpp_action.hpp>
 #include <rviz_common/panel.hpp>
 #include <control_msgs/action/gripper_command.hpp>
+#include <std_msgs/msg/float64_multi_array.hpp>
 
 #include <QWidget>
 #include <QSlider>
@@ -27,6 +34,8 @@
 #include <QHBoxLayout>
 #include <QGroupBox>
 #include <QComboBox>
+#include <QTimer>
+#include <QToolButton>
 
 namespace openarmx_gripper_panel
 {
@@ -52,25 +61,54 @@ private Q_SLOTS:
   void onGripperSelectionChanged(int index);
 
 private:
+  enum class BackendMode { None = 0, Action = 1, Topic = 2 };
+
   void createLayout();
+  void applyLanguage();
+  QString trUi(const char* zh, const char* en) const;
   void sendGripperCommand(const std::string& side, double position);
+  void updatePresetButtons(int slider_mm);
+  void updateConnectionStatus();
+  void setStatusBanner(const QString& text, const QString& css);
+  BackendMode detectSideMode(bool is_left) const;
   std::string getSelectedGripper() const;
 
   // ROS2 interfaces
   rclcpp::Node::SharedPtr node_;
+  std::unique_ptr<openarmx_jog_interlock::Channel> hand_channels_[2];
+  void releaseHands();
+  std::shared_ptr<rclcpp::executors::SingleThreadedExecutor> executor_;
   rclcpp_action::Client<control_msgs::action::GripperCommand>::SharedPtr left_gripper_client_;
   rclcpp_action::Client<control_msgs::action::GripperCommand>::SharedPtr right_gripper_client_;
+  rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr left_topic_pub_;
+  rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr right_topic_pub_;
+  rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr left_fwd_topic_pub_;
+  rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr right_fwd_topic_pub_;
+  QTimer* ros_timer_{nullptr};
+  QTimer* status_timer_{nullptr};
 
   // UI components
-  QComboBox* gripper_selector_;
-  QSlider* position_slider_;
-  QLabel* value_label_;
-  QLabel* status_label_;
+  QLabel* title_label_{nullptr};
+  QToolButton* lang_button_{nullptr};
+  QGroupBox* selector_group_{nullptr};
+  QLabel* selector_label_{nullptr};
+  QGroupBox* control_group_{nullptr};
+  QLabel* slider_label_{nullptr};
+  QLabel* help_label_{nullptr};
+  QComboBox* gripper_selector_{nullptr};
+  QSlider* position_slider_{nullptr};
+  QLabel* value_label_{nullptr};
+  QLabel* status_label_{nullptr};
 
-  QPushButton* close_btn_;
-  QPushButton* half_btn_;
-  QPushButton* open_btn_;
-  QPushButton* apply_btn_;
+  QPushButton* close_btn_{nullptr};
+  QPushButton* half_btn_{nullptr};
+  QPushButton* open_btn_{nullptr};
+  QPushButton* apply_btn_{nullptr};
+
+  int last_connection_code_{-1};
+  bool command_in_flight_{false};
+  uint64_t command_generation_{0};
+  bool english_{false};
 
   // Constants
   static constexpr double GRIPPER_CLOSED = 0.0;

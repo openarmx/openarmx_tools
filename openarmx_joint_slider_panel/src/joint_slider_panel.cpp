@@ -8,14 +8,18 @@
 #include <utility>
 #include <vector>
 
-#include <QGroupBox>
 #include <QComboBox>
-#include <QHBoxLayout>
-#include <QScrollArea>
-#include <QTimer>
-#include <QVBoxLayout>
 #include <QFontDatabase>
 #include <QFontMetrics>
+#include <QFrame>
+#include <QGroupBox>
+#include <QHBoxLayout>
+#include <QMetaObject>
+#include <QPointer>
+#include <QScrollArea>
+#include <QSignalBlocker>
+#include <QTimer>
+#include <QVBoxLayout>
 #include <kdl_parser/kdl_parser.hpp>
 #include <pluginlib/class_list_macros.hpp>
 #include <rclcpp/parameter_client.hpp>
@@ -25,23 +29,81 @@ using namespace std::chrono_literals;
 
 namespace openarmx_joint_slider_panel {
 
+namespace {
+constexpr const char * kPanelButtonQss =
+    "QPushButton { padding: 4px 8px; border: 1px solid #cbd5e1; border-radius: 4px; "
+    "background-color: #f8fafc; color: #1e293b; }"
+    "QPushButton:hover { background-color: #e2e8f0; border-color: #94a3b8; }"
+    "QPushButton:pressed { background-color: #cbd5e1; border-color: #64748b; }"
+    "QPushButton:disabled { background-color: #e5e7eb; color: #9ca3af; border-color: #d1d5db; }";
+
+constexpr const char * kLangButtonQss =
+    "QToolButton { padding: 2px 7px; border: 1px solid #cbd5e1; border-radius: 4px; "
+    "background-color: #f8fafc; color: #334155; font-size: 11px; font-weight: 600; }"
+    "QToolButton:hover { background-color: #e2e8f0; border-color: #94a3b8; }"
+    "QToolButton:checked { background-color: #dbeafe; color: #1d4ed8; border-color: #93c5fd; }"
+    "QToolButton:checked:hover { background-color: #bfdbfe; border-color: #60a5fa; }";
+}  // namespace
+
 JointSliderPanel::JointSliderPanel(QWidget *parent) : rviz_common::Panel(parent) {
   setupUi();
 }
 
 JointSliderPanel::~JointSliderPanel() {
+  if (ros_spin_timer_) {
+    ros_spin_timer_->stop();
+  }
+  if (status_timer_) {
+    status_timer_->stop();
+  }
+  if (preview_send_timer_) {
+    preview_send_timer_->stop();
+  }
+  if (preview_publish_timer_) {
+    preview_publish_timer_->stop();
+  }
   stopCommandWorker();
+  async_param_clients_.clear();
+  if (executor_ && node_ && rclcpp::ok()) {
+    executor_->remove_node(node_);
+  }
+  executor_.reset();
+  node_.reset();
+}
+
+QString JointSliderPanel::trUi(const char *zh, const char *en) const {
+  return english_ ? QString::fromUtf8(en) : QString::fromUtf8(zh);
 }
 
 void JointSliderPanel::setupUi() {
-  auto *root_layout = new QVBoxLayout;
+  setStyleSheet(QString::fromUtf8(kPanelButtonQss));
 
-  auto *title = new QLabel("<h3>OpenArmX 关节滑块面板</h3>");
-  title->setAlignment(Qt::AlignCenter);
-  root_layout->addWidget(title);
+  auto *root_layout = new QVBoxLayout;
+  root_layout->setContentsMargins(6, 6, 6, 6);
+  root_layout->setSpacing(6);
+
+  auto *header_row = new QHBoxLayout;
+  header_row->setSpacing(6);
+  title_label_ = new QLabel;
+  title_label_->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+  title_label_->setWordWrap(true);
+  header_row->addWidget(title_label_, 1);
+
+  lang_button_ = new QToolButton;
+  lang_button_->setObjectName("lang_toggle_button");
+  lang_button_->setText("CN/EN");
+  lang_button_->setCheckable(true);
+  lang_button_->setChecked(english_);
+  lang_button_->setFixedHeight(24);
+  lang_button_->setMinimumWidth(48);
+  lang_button_->setCursor(Qt::PointingHandCursor);
+  lang_button_->setStyleSheet(QString::fromUtf8(kLangButtonQss));
+  header_row->addWidget(lang_button_);
+  root_layout->addLayout(header_row);
 
   auto *mode_row = new QHBoxLayout;
-  mode_row->addWidget(new QLabel("末端模式:"));
+  mode_label_ = new QLabel;
+  mode_row->addWidget(mode_label_);
   end_effector_mode_combo_ = new QComboBox;
   end_effector_mode_combo_->addItem("夹爪模式", static_cast<int>(EndEffectorMode::Gripper));
   end_effector_mode_combo_->addItem("手部模式 (O6)", static_cast<int>(EndEffectorMode::Hand));
@@ -50,11 +112,17 @@ void JointSliderPanel::setupUi() {
 
   auto *scroll_area = new QScrollArea;
   scroll_area->setWidgetResizable(true);
+  scroll_area->setFrameShape(QFrame::NoFrame);
+  scroll_area->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
   auto *scroll_content = new QWidget;
   auto *scroll_layout = new QVBoxLayout;
+  scroll_layout->setContentsMargins(2, 2, 2, 2);
+  scroll_layout->setSpacing(6);
 
-  left_group_ = new QGroupBox("左臂 (7关节 + 夹爪)");
+  left_group_ = new QGroupBox;
   auto *left_layout = new QVBoxLayout;
+  left_layout->setContentsMargins(6, 8, 6, 8);
+  left_layout->setSpacing(2);
   for (size_t i = 0; i < left_arm_sliders_.size(); ++i) {
     const QString name = QString("左关节 %1").arg(static_cast<int>(i + 1));
     left_arm_sliders_[i] = createJointSliderRow(name, left_layout, false, 0.0);
@@ -63,8 +131,10 @@ void JointSliderPanel::setupUi() {
   left_group_->setLayout(left_layout);
   scroll_layout->addWidget(left_group_);
 
-  right_group_ = new QGroupBox("右臂 (7关节 + 夹爪)");
+  right_group_ = new QGroupBox;
   auto *right_layout = new QVBoxLayout;
+  right_layout->setContentsMargins(6, 8, 6, 8);
+  right_layout->setSpacing(2);
   for (size_t i = 0; i < right_arm_sliders_.size(); ++i) {
     const QString name = QString("右关节 %1").arg(static_cast<int>(i + 1));
     right_arm_sliders_[i] = createJointSliderRow(name, right_layout, false, 0.0);
@@ -73,61 +143,69 @@ void JointSliderPanel::setupUi() {
   right_group_->setLayout(right_layout);
   scroll_layout->addWidget(right_group_);
 
-  hand_control_group_ = new QGroupBox("O6 手部控制 (0-255)");
+  hand_control_group_ = new QGroupBox;
   auto *hand_layout = new QVBoxLayout;
+  hand_layout->setContentsMargins(6, 8, 6, 8);
+  hand_layout->setSpacing(4);
   auto *hand_button_row = new QHBoxLayout;
-  o6_open_button_ = new QPushButton("O6 张开");
-  o6_close_button_ = new QPushButton("O6 握拳");
+  o6_open_button_ = new QPushButton;
+  o6_close_button_ = new QPushButton;
   hand_button_row->addWidget(o6_open_button_);
   hand_button_row->addWidget(o6_close_button_);
   hand_layout->addLayout(hand_button_row);
 
-  auto *left_o6_group = new QGroupBox("左 O6 手");
+  left_o6_group_ = new QGroupBox;
   auto *left_o6_layout = new QVBoxLayout;
+  left_o6_layout->setContentsMargins(6, 8, 6, 8);
+  left_o6_layout->setSpacing(2);
   for (size_t i = 0; i < left_o6_sliders_.size(); ++i) {
     left_o6_sliders_[i] = createO6SliderRow(
         QString("左 %1").arg(QString::fromStdString(o6_joint_names_[i])),
         left_o6_layout,
         o6_open_pose_[i]);
   }
-  left_o6_group->setLayout(left_o6_layout);
-  hand_layout->addWidget(left_o6_group);
+  left_o6_group_->setLayout(left_o6_layout);
+  hand_layout->addWidget(left_o6_group_);
 
-  auto *right_o6_group = new QGroupBox("右 O6 手");
+  right_o6_group_ = new QGroupBox;
   auto *right_o6_layout = new QVBoxLayout;
+  right_o6_layout->setContentsMargins(6, 8, 6, 8);
+  right_o6_layout->setSpacing(2);
   for (size_t i = 0; i < right_o6_sliders_.size(); ++i) {
     right_o6_sliders_[i] = createO6SliderRow(
         QString("右 %1").arg(QString::fromStdString(o6_joint_names_[i])),
         right_o6_layout,
         o6_open_pose_[i]);
   }
-  right_o6_group->setLayout(right_o6_layout);
-  hand_layout->addWidget(right_o6_group);
+  right_o6_group_->setLayout(right_o6_layout);
+  hand_layout->addWidget(right_o6_group_);
   hand_control_group_->setLayout(hand_layout);
   scroll_layout->addWidget(hand_control_group_);
 
   scroll_layout->addStretch();
   scroll_content->setLayout(scroll_layout);
   scroll_area->setWidget(scroll_content);
-  root_layout->addWidget(scroll_area);
+  root_layout->addWidget(scroll_area, 1);
 
   auto *button_row = new QHBoxLayout;
   hands_up_button_ = new QPushButton("Hands Up");
-  home_button_ = new QPushButton("Home 回零");
+  home_button_ = new QPushButton;
 
   button_row->addWidget(hands_up_button_);
   button_row->addWidget(home_button_);
   root_layout->addLayout(button_row);
 
   auto *joint_step_row = new QHBoxLayout;
-  joint_step_row->addWidget(new QLabel("关节步长:"));
+  joint_step_row->setSpacing(6);
+  joint_step_label_ = new QLabel;
+  joint_step_row->addWidget(joint_step_label_);
   joint_step_slider_ = new QSlider(Qt::Horizontal);
   joint_step_slider_->setRange(1, 200);  // 0.001~0.200 rad per cycle
   joint_step_slider_->setValue(joint_step_mrad_);
   joint_step_slider_->setTickInterval(10);
   joint_step_slider_->setTickPosition(QSlider::TicksBelow);
   joint_step_value_label_ = new QLabel(QString("%1 mrad").arg(joint_step_mrad_));
-  joint_step_value_label_->setMinimumWidth(90);
+  joint_step_value_label_->setMinimumWidth(68);
   joint_step_value_label_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
   joint_step_row->addWidget(joint_step_slider_, 1);
   joint_step_row->addWidget(joint_step_value_label_);
@@ -136,7 +214,9 @@ void JointSliderPanel::setupUi() {
   gripper_step_widget_ = new QWidget;
   auto *gripper_step_row = new QHBoxLayout(gripper_step_widget_);
   gripper_step_row->setContentsMargins(0, 0, 0, 0);
-  gripper_step_row->addWidget(new QLabel("夹爪步长:"));
+  gripper_step_row->setSpacing(6);
+  gripper_step_label_ = new QLabel;
+  gripper_step_row->addWidget(gripper_step_label_);
   gripper_step_slider_ = new QSlider(Qt::Horizontal);
   gripper_step_slider_->setRange(1, 100);  // 0.1~10.0 mm per cycle
   gripper_step_slider_->setValue(gripper_step_tenth_mm_);
@@ -144,13 +224,13 @@ void JointSliderPanel::setupUi() {
   gripper_step_slider_->setTickPosition(QSlider::TicksBelow);
   gripper_step_value_label_ = new QLabel(
       QString("%1 mm").arg(static_cast<double>(gripper_step_tenth_mm_) / 10.0, 0, 'f', 1));
-  gripper_step_value_label_->setMinimumWidth(90);
+  gripper_step_value_label_->setMinimumWidth(68);
   gripper_step_value_label_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
   gripper_step_row->addWidget(gripper_step_slider_, 1);
   gripper_step_row->addWidget(gripper_step_value_label_);
   root_layout->addWidget(gripper_step_widget_);
 
-  status_label_ = new QLabel("状态: 等待初始化...");
+  status_label_ = new QLabel;
   status_label_->setWordWrap(true);
   status_label_->setStyleSheet("background-color: #f0f0f0; padding: 6px; border-radius: 4px;");
   root_layout->addWidget(status_label_);
@@ -166,8 +246,79 @@ void JointSliderPanel::setupUi() {
   connect(joint_step_slider_, &QSlider::valueChanged, this, &JointSliderPanel::onJointStepSliderChanged);
   connect(gripper_step_slider_, &QSlider::valueChanged, this,
           &JointSliderPanel::onGripperStepSliderChanged);
+  connect(lang_button_, &QToolButton::toggled, this, [this](bool checked) {
+    if (english_ != checked) {
+      english_ = checked;
+      applyLanguage();
+      Q_EMIT configChanged();
+    }
+  });
 
+  applyLanguage();
+}
+
+void JointSliderPanel::applyLanguage() {
+  if (title_label_) {
+    title_label_->setText(trUi("<h3>OpenArmX 关节滑块面板</h3>", "<h3>OpenArmX Joint Slider Panel</h3>"));
+  }
+  if (lang_button_) {
+    lang_button_->setToolTip(trUi(
+        "当前：中文（点击切换为英文）",
+        "Current: English (Click for Chinese)"));
+  }
+  if (mode_label_) mode_label_->setText(trUi("末端模式:", "End-Effector:"));
+  if (end_effector_mode_combo_) {
+    QSignalBlocker blocker(end_effector_mode_combo_);
+    end_effector_mode_combo_->setItemText(0, trUi("夹爪模式", "Gripper Mode"));
+    end_effector_mode_combo_->setItemText(1, trUi("手部模式 (O6)", "Hand Mode (O6)"));
+  }
+  for (size_t i = 0; i < left_arm_sliders_.size(); ++i) {
+    if (left_arm_sliders_[i].name_label) {
+      left_arm_sliders_[i].name_label->setText(
+          trUi("左关节 %1", "Left J%1").arg(static_cast<int>(i + 1)));
+    }
+  }
+  if (left_gripper_slider_.name_label) {
+    left_gripper_slider_.name_label->setText(trUi("左夹爪 (mm)", "Left Gripper"));
+  }
+  for (size_t i = 0; i < right_arm_sliders_.size(); ++i) {
+    if (right_arm_sliders_[i].name_label) {
+      right_arm_sliders_[i].name_label->setText(
+          trUi("右关节 %1", "Right J%1").arg(static_cast<int>(i + 1)));
+    }
+  }
+  if (right_gripper_slider_.name_label) {
+    right_gripper_slider_.name_label->setText(trUi("右夹爪 (mm)", "Right Gripper"));
+  }
+  if (hand_control_group_) {
+    hand_control_group_->setTitle(trUi("O6 手部控制 (0-255)", "O6 Hand Control (0-255)"));
+  }
+  if (o6_open_button_) o6_open_button_->setText(trUi("O6 张开", "O6 Open"));
+  if (o6_close_button_) o6_close_button_->setText(trUi("O6 握拳", "O6 Close"));
+  if (left_o6_group_) left_o6_group_->setTitle(trUi("左 O6 手", "Left O6 Hand"));
+  if (right_o6_group_) right_o6_group_->setTitle(trUi("右 O6 手", "Right O6 Hand"));
+  for (size_t i = 0; i < left_o6_sliders_.size(); ++i) {
+    if (left_o6_sliders_[i].name_label) {
+      left_o6_sliders_[i].name_label->setText(
+          trUi("左 %1", "L %1").arg(QString::fromStdString(o6_joint_names_[i])));
+    }
+  }
+  for (size_t i = 0; i < right_o6_sliders_.size(); ++i) {
+    if (right_o6_sliders_[i].name_label) {
+      right_o6_sliders_[i].name_label->setText(
+          trUi("右 %1", "R %1").arg(QString::fromStdString(o6_joint_names_[i])));
+    }
+  }
+  if (hands_up_button_) hands_up_button_->setText("Hands Up");
+  if (home_button_) home_button_->setText(trUi("Home 回零", "Home"));
+  if (joint_step_label_) joint_step_label_->setText(trUi("关节步长:", "Joint Step:"));
+  if (gripper_step_label_) gripper_step_label_->setText(trUi("夹爪步长:", "Gripper Step:"));
   updateEndEffectorModeUi();
+  if (node_) {
+    updateStatusText();
+  } else if (status_label_) {
+    status_label_->setText(trUi("状态: 等待初始化...", "Status: Waiting for initialization..."));
+  }
 }
 
 JointSliderPanel::SliderBinding JointSliderPanel::createJointSliderRow(const QString &title,
@@ -175,10 +326,13 @@ JointSliderPanel::SliderBinding JointSliderPanel::createJointSliderRow(const QSt
                                                                        bool is_gripper,
                                                                        double init_value) {
   auto *row_layout = new QHBoxLayout;
+  row_layout->setContentsMargins(0, 2, 0, 2);
+  row_layout->setSpacing(6);
   auto *name_label = new QLabel(title);
-  name_label->setMinimumWidth(120);
+  name_label->setMinimumWidth(84);
 
   auto *slider = new QSlider(Qt::Horizontal);
+  slider->setMinimumWidth(50);
   slider->setTickPosition(QSlider::TicksBelow);
 
   if (is_gripper) {
@@ -200,15 +354,15 @@ JointSliderPanel::SliderBinding JointSliderPanel::createJointSliderRow(const QSt
   value_label->setFont(mono_font);
   QFontMetrics fm(mono_font);
   if (is_gripper) {
-    const int width = fm.horizontalAdvance("00 mm (0.044 m)") + 14;
+    const int width = fm.horizontalAdvance("00 mm (0.044 m)") + 8;
     value_label->setFixedWidth(width);
   } else {
-    const int width = fm.horizontalAdvance("+000.0°") + 14;
+    const int width = fm.horizontalAdvance("+000.0°") + 8;
     value_label->setFixedWidth(width);
   }
 
   row_layout->addWidget(name_label);
-  row_layout->addWidget(slider);
+  row_layout->addWidget(slider, 1);
   row_layout->addWidget(value_label);
 
   auto *row_widget = new QWidget;
@@ -217,6 +371,7 @@ JointSliderPanel::SliderBinding JointSliderPanel::createJointSliderRow(const QSt
 
   SliderBinding binding;
   binding.row_widget = row_widget;
+  binding.name_label = name_label;
   binding.slider = slider;
   binding.value_label = value_label;
   binding.is_gripper = is_gripper;
@@ -237,10 +392,13 @@ JointSliderPanel::SliderBinding JointSliderPanel::createJointSliderRow(const QSt
 JointSliderPanel::SliderBinding JointSliderPanel::createO6SliderRow(
     const QString &title, QVBoxLayout *parent_layout, int init_value) {
   auto *row_layout = new QHBoxLayout;
+  row_layout->setContentsMargins(0, 2, 0, 2);
+  row_layout->setSpacing(6);
   auto *name_label = new QLabel(title);
-  name_label->setMinimumWidth(180);
+  name_label->setMinimumWidth(120);
 
   auto *slider = new QSlider(Qt::Horizontal);
+  slider->setMinimumWidth(50);
   slider->setRange(kO6SliderMin, kO6SliderMax);
   slider->setTickInterval(25);
   slider->setTickPosition(QSlider::TicksBelow);
@@ -248,10 +406,10 @@ JointSliderPanel::SliderBinding JointSliderPanel::createO6SliderRow(
 
   auto *value_label = new QLabel;
   value_label->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
-  value_label->setFixedWidth(48);
+  value_label->setFixedWidth(40);
 
   row_layout->addWidget(name_label);
-  row_layout->addWidget(slider);
+  row_layout->addWidget(slider, 1);
   row_layout->addWidget(value_label);
 
   auto *row_widget = new QWidget;
@@ -260,6 +418,7 @@ JointSliderPanel::SliderBinding JointSliderPanel::createO6SliderRow(
 
   SliderBinding binding;
   binding.row_widget = row_widget;
+  binding.name_label = name_label;
   binding.slider = slider;
   binding.value_label = value_label;
   binding.is_o6 = true;
@@ -397,9 +556,20 @@ void JointSliderPanel::onEndEffectorModeChanged(int index) {
           : EndEffectorMode::Gripper);
   updateEndEffectorModeUi();
 
-  {
+  // Keep arm command_target_ intact so switching end-effector mode does not
+  // abort an in-progress arm motion; only re-sync gripper target if switching back.
+  if (shouldUseGripperMode()) {
     std::lock_guard<std::mutex> lock(command_mutex_);
-    command_state_initialized_ = false;
+    if (command_state_initialized_) {
+      auto it_l = latest_joint_state_map_.find(left_gripper_joint_name_);
+      if (it_l != latest_joint_state_map_.end()) {
+        command_target_.left_gripper = it_l->second;
+      }
+      auto it_r = latest_joint_state_map_.find(right_gripper_joint_name_);
+      if (it_r != latest_joint_state_map_.end()) {
+        command_target_.right_gripper = it_r->second;
+      }
+    }
   }
   updateDesiredTargetFromSliders();
   if (shouldUseHandMode()) {
@@ -410,10 +580,14 @@ void JointSliderPanel::onEndEffectorModeChanged(int index) {
 void JointSliderPanel::updateEndEffectorModeUi() {
   const bool gripper_mode = shouldUseGripperMode();
   if (left_group_) {
-    left_group_->setTitle(gripper_mode ? "左臂 (7关节 + 夹爪)" : "左臂 (7关节 + O6手)");
+    left_group_->setTitle(gripper_mode
+        ? trUi("左臂 (7关节 + 夹爪)", "Left Arm (7 Joints + Gripper)")
+        : trUi("左臂 (7关节 + O6手)", "Left Arm (7 Joints + O6 Hand)"));
   }
   if (right_group_) {
-    right_group_->setTitle(gripper_mode ? "右臂 (7关节 + 夹爪)" : "右臂 (7关节 + O6手)");
+    right_group_->setTitle(gripper_mode
+        ? trUi("右臂 (7关节 + 夹爪)", "Right Arm (7 Joints + Gripper)")
+        : trUi("右臂 (7关节 + O6手)", "Right Arm (7 Joints + O6 Hand)"));
   }
   if (left_gripper_slider_.row_widget) {
     left_gripper_slider_.row_widget->setVisible(gripper_mode);
@@ -451,6 +625,7 @@ void JointSliderPanel::setO6OpenPose() {
   }
   suppress_o6_events_ = false;
   publishO6Commands();
+  setStatus(trUi("已发送 O6 张开指令", "Sent O6 Open command"), "#E3F2FD");
 }
 
 void JointSliderPanel::setO6ClosedPose() {
@@ -467,6 +642,7 @@ void JointSliderPanel::setO6ClosedPose() {
   }
   suppress_o6_events_ = false;
   publishO6Commands();
+  setStatus(trUi("已发送 O6 握拳指令", "Sent O6 Close command"), "#E3F2FD");
 }
 
 void JointSliderPanel::publishO6Commands() {
@@ -489,68 +665,116 @@ void JointSliderPanel::publishO6Commands() {
   publish_pose(collectO6Pose(right_o6_sliders_), right_o6_command_pub_);
 }
 
+void JointSliderPanel::applyRobotDescriptionXml(const std::string &urdf_xml,
+                                                const std::string &source_name) {
+  if (urdf_xml.empty()) {
+    return;
+  }
+  setupPreviewModel(urdf_xml);
+  preview_dirty_ = true;
+  if (applyUrdfJointLimits(urdf_xml)) {
+    joint_limits_loaded_ = true;
+    joint_limits_source_node_ = source_name;
+  }
+  scheduleLivePreview();
+}
+
 bool JointSliderPanel::loadJointLimitsFromRobotDescription() {
-  std::vector<std::string> candidate_nodes = {
-      "/controller_manager", "/robot_state_publisher", "/move_group"};
-
-  // Also probe namespaced instances to avoid hard dependency on global node names.
-  if (node_) {
-    std::set<std::string> candidate_set(candidate_nodes.begin(), candidate_nodes.end());
-    const auto graph_nodes = node_->get_node_graph_interface()->get_node_names_and_namespaces();
-    for (const auto &entry : graph_nodes) {
-      const std::string &name = entry.first;
-      const std::string &ns = entry.second;
-      if (name.find("controller_manager") == std::string::npos &&
-          name.find("robot_state_publisher") == std::string::npos &&
-          name.find("move_group") == std::string::npos) {
-        continue;
-      }
-
-      std::string full_name = ns;
-      if (full_name.empty()) {
-        full_name = "/";
-      }
-      if (full_name.back() != '/') {
-        full_name.push_back('/');
-      }
-      full_name += name;
-      candidate_set.insert(full_name);
-    }
-    candidate_nodes.assign(candidate_set.begin(), candidate_set.end());
+  if (joint_limits_loaded_ && preview_model_ready_) {
+    return true;
+  }
+  if (!node_ || !rclcpp::ok()) {
+    return false;
+  }
+  const auto now = std::chrono::steady_clock::now();
+  if (description_request_in_flight_ && now < description_request_deadline_) {
+    return false;
   }
 
-  for (const auto &node_name : candidate_nodes) {
-    try {
-      auto param_client = std::make_shared<rclcpp::SyncParametersClient>(node_, node_name);
-      if (!param_client->wait_for_service(700ms)) {
-        continue;
-      }
+  std::vector<std::string> candidate_nodes = {
+      "/robot_state_publisher", "/controller_manager", "/move_group"};
 
-      const auto params = param_client->get_parameters({"robot_description"});
-      if (params.empty()) {
-        continue;
-      }
-      if (params[0].get_type() != rclcpp::ParameterType::PARAMETER_STRING) {
-        continue;
-      }
-
-      const std::string urdf_xml = params[0].as_string();
-      if (urdf_xml.empty()) {
-        continue;
-      }
-
-      setupPreviewModel(urdf_xml);
-
-      if (applyUrdfJointLimits(urdf_xml)) {
-        joint_limits_loaded_ = true;
-        joint_limits_source_node_ = node_name;
-        return true;
-      }
-    } catch (const std::exception &) {
+  // Also probe namespaced instances without blocking the Qt GUI thread.
+  std::set<std::string> candidate_set(candidate_nodes.begin(), candidate_nodes.end());
+  const auto graph_nodes = node_->get_node_graph_interface()->get_node_names_and_namespaces();
+  for (const auto &entry : graph_nodes) {
+    const std::string &name = entry.first;
+    const std::string &ns = entry.second;
+    if (name.find("controller_manager") == std::string::npos &&
+        name.find("robot_state_publisher") == std::string::npos &&
+        name.find("move_group") == std::string::npos) {
       continue;
     }
+
+    std::string full_name = ns;
+    if (full_name.empty()) {
+      full_name = "/";
+    }
+    if (full_name.back() != '/') {
+      full_name.push_back('/');
+    }
+    full_name += name;
+    candidate_set.insert(full_name);
   }
-  return false;
+  candidate_nodes.assign(candidate_set.begin(), candidate_set.end());
+
+  struct BatchTracker {
+    int remaining{0};
+    bool applied{false};
+  };
+  auto tracker = std::make_shared<BatchTracker>();
+  QPointer<JointSliderPanel> guard(this);
+  int dispatched = 0;
+
+  for (const auto &node_name : candidate_nodes) {
+    auto &param_client = async_param_clients_[node_name];
+    if (!param_client) {
+      param_client = std::make_shared<rclcpp::AsyncParametersClient>(node_, node_name);
+    }
+    if (!param_client->service_is_ready()) {
+      continue;
+    }
+    ++tracker->remaining;
+    ++dispatched;
+    param_client->get_parameters(
+        {"robot_description"},
+        [guard, tracker, node_name](std::shared_future<std::vector<rclcpp::Parameter>> future) {
+          std::string urdf_xml;
+          try {
+            const auto params = future.get();
+            if (!params.empty() &&
+                params[0].get_type() == rclcpp::ParameterType::PARAMETER_STRING) {
+              urdf_xml = params[0].as_string();
+            }
+          } catch (const std::exception &) {
+            urdf_xml.clear();
+          }
+          if (!guard) {
+            return;
+          }
+          QMetaObject::invokeMethod(
+              guard,
+              [guard, tracker, urdf_xml = std::move(urdf_xml), node_name]() {
+                if (!guard) {
+                  return;
+                }
+                if (!tracker->applied && !urdf_xml.empty()) {
+                  tracker->applied = true;
+                  guard->applyRobotDescriptionXml(urdf_xml, node_name);
+                }
+                if (--tracker->remaining <= 0) {
+                  guard->description_request_in_flight_ = false;
+                }
+              },
+              Qt::QueuedConnection);
+        });
+  }
+
+  if (dispatched > 0) {
+    description_request_in_flight_ = true;
+    description_request_deadline_ = now + 2s;
+  }
+  return joint_limits_loaded_;
 }
 
 void JointSliderPanel::onInitialize() {
@@ -569,27 +793,29 @@ void JointSliderPanel::onInitialize() {
       "joint_states", 30,
       std::bind(&JointSliderPanel::jointStateCallback, this, std::placeholders::_1));
 
-  // Fallback robot description source for cases where parameter services are namespaced
-  // or unavailable when panel initializes.
+  // Primary fast non-blocking source via transient_local /robot_description topic.
   rclcpp::QoS description_qos(rclcpp::KeepLast(1));
   description_qos.reliable();
   description_qos.transient_local();
+  QPointer<JointSliderPanel> guard(this);
   robot_description_sub_ = node_->create_subscription<std_msgs::msg::String>(
-      "robot_description", description_qos, [this](const std_msgs::msg::String::SharedPtr msg) {
-        if (!msg || msg->data.empty()) {
+      "/robot_description", description_qos,
+      [guard](const std_msgs::msg::String::SharedPtr msg) {
+        if (!guard || !msg || msg->data.empty()) {
           return;
         }
-
-        setupPreviewModel(msg->data);
-
-        if (applyUrdfJointLimits(msg->data)) {
-          joint_limits_loaded_ = true;
-          joint_limits_source_node_ = "robot_description(topic)";
-        }
+        guard->applyRobotDescriptionXml(msg->data, "/robot_description(topic)");
       });
 
+  executor_ = std::make_shared<rclcpp::executors::SingleThreadedExecutor>();
+  executor_->add_node(node_);
+
   ros_spin_timer_ = new QTimer(this);
-  connect(ros_spin_timer_, &QTimer::timeout, this, [this]() { rclcpp::spin_some(node_); });
+  connect(ros_spin_timer_, &QTimer::timeout, this, [this]() {
+    if (executor_ && rclcpp::ok()) {
+      executor_->spin_some();
+    }
+  });
   ros_spin_timer_->start(50);
 
   status_timer_ = new QTimer(this);
@@ -655,7 +881,7 @@ void JointSliderPanel::jointStateCallback(const sensor_msgs::msg::JointState::Sh
 
     if (!auto_sync_done_) {
       auto_sync_done_ = true;
-      setStatus("已启用 /joint_states 实时同步显示", "#E3F2FD");
+      setStatus(trUi("已启用 /joint_states 实时同步显示", "Synced with live /joint_states"), "#E3F2FD");
     }
     scheduleLivePreview();
   }
@@ -745,7 +971,7 @@ bool JointSliderPanel::applyJointStateToSliders() {
 
 void JointSliderPanel::onHandsUpClicked() {
   if (!node_) {
-    setStatus("面板尚未初始化", "#FFCDD2");
+    setStatus(trUi("面板尚未初始化", "Panel not initialized"), "#FFCDD2");
     return;
   }
 
@@ -772,7 +998,7 @@ void JointSliderPanel::onHandsUpClicked() {
 
   suppress_slider_events_ = false;
   updateDesiredTargetFromSliders();
-  setStatus("已设置 Hands Up 目标位，正在按步长分段执行", "#E3F2FD");
+  setStatus(trUi("已设置 Hands Up 目标位，正在按步长分段执行", "Hands Up target set; stepping toward target"), "#E3F2FD");
 }
 
 void JointSliderPanel::onJointStepSliderChanged(int value) {
@@ -821,16 +1047,17 @@ void JointSliderPanel::setHomeSliders() {
 
 void JointSliderPanel::onHomeClicked() {
   if (!node_) {
-    setStatus("面板尚未初始化", "#FFCDD2");
+    setStatus(trUi("面板尚未初始化", "Panel not initialized"), "#FFCDD2");
     return;
   }
 
   setHomeSliders();
   updateDesiredTargetFromSliders();
-  setStatus("已设置 Home 目标位，正在按步长分段执行", "#E3F2FD");
+  setStatus(trUi("已设置 Home 目标位，正在按步长分段执行", "Home target set; stepping toward target"), "#E3F2FD");
 }
 
 void JointSliderPanel::scheduleLivePreview() {
+  preview_dirty_ = true;
   if (!live_preview_enabled_ || !preview_send_timer_) {
     return;
   }
@@ -998,6 +1225,9 @@ void JointSliderPanel::publishPreviewTransforms() {
   if (!transforms.empty()) {
     preview_tf_broadcaster_->sendTransform(transforms);
     last_preview_send_time_ = std::chrono::steady_clock::now();
+    last_published_preview_target_ = preview_target;
+    has_published_preview_ = true;
+    preview_dirty_ = false;
   }
 }
 
@@ -1014,12 +1244,18 @@ void JointSliderPanel::onPreviewPublishTimer() {
     return;
   }
 
+  const auto now = std::chrono::steady_clock::now();
   if (preview_model_ready_) {
-    publishPreviewTransforms();
+    const TargetState current_target = collectTargetStateFromSliders();
+    const bool changed = preview_dirty_ || !has_published_preview_ ||
+                         !targetStatesApproxEqual(current_target, last_published_preview_target_);
+    const bool keepalive_due = (now - last_preview_send_time_) >= 500ms;  // 2 Hz keepalive
+    if (changed || keepalive_due) {
+      publishPreviewTransforms();
+    }
     return;
   }
 
-  const auto now = std::chrono::steady_clock::now();
   if (now < preview_model_retry_time_) {
     return;
   }
@@ -1197,9 +1433,14 @@ void JointSliderPanel::setStatus(const QString &text, const QString &color_hex) 
   if (!status_label_) {
     return;
   }
-  status_label_->setText(text);
-  status_label_->setStyleSheet(
-      QString("background-color: %1; padding: 6px; border-radius: 4px;").arg(color_hex));
+  if (status_label_->text() != text) {
+    status_label_->setText(text);
+  }
+  const QString css =
+      QString("background-color: %1; padding: 6px; border-radius: 4px;").arg(color_hex);
+  if (status_label_->styleSheet() != css) {
+    status_label_->setStyleSheet(css);
+  }
 }
 
 void JointSliderPanel::updateStatusText() {
@@ -1207,19 +1448,27 @@ void JointSliderPanel::updateStatusText() {
     return;
   }
 
-  const QString joint_state_str = has_joint_state_ ? "joint_states: 正常" : "joint_states: 等待中";
+  const QString joint_state_str = has_joint_state_
+      ? trUi("joint_states: 正常", "joint_states: OK")
+      : trUi("joint_states: 等待中", "joint_states: Waiting");
   const QString limits_str =
       joint_limits_loaded_
-          ? QString("限位: 来自 %1 的 URDF").arg(QString::fromStdString(joint_limits_source_node_))
-          : "限位: 使用默认兜底值";
+          ? trUi("限位: 来自 %1 的 URDF", "Limits: URDF from %1")
+                .arg(QString::fromStdString(joint_limits_source_node_))
+          : trUi("限位: 使用默认兜底值", "Limits: default fallback");
   const QString step_str =
       shouldUseGripperMode()
-          ? QString("步长: %1 mrad / 夹爪 %2 mm")
+          ? trUi("步长: %1 mrad / 夹爪 %2 mm", "Step: %1 mrad / Gripper %2 mm")
                 .arg(joint_step_mrad_)
                 .arg(static_cast<double>(gripper_step_tenth_mm_) / 10.0, 0, 'f', 1)
-          : QString("步长: %1 mrad / O6手直接发布").arg(joint_step_mrad_);
-  const QString mode_str = shouldUseGripperMode() ? "夹爪模式(8轴)" : "手部模式(7轴+O6)";
-  setStatus(QString("控制: %1 滑块直控(分段执行) | %2 | %3 | %4 | 预览: 半透明实时(按滑块目标, 不受步长影响)")
+          : trUi("步长: %1 mrad / O6手直接发布", "Step: %1 mrad / O6 direct")
+                .arg(joint_step_mrad_);
+  const QString mode_str = shouldUseGripperMode()
+      ? trUi("夹爪模式(8轴)", "Gripper (8-DOF)")
+      : trUi("手部模式(7轴+O6)", "Hand (7-DOF+O6)");
+  setStatus(trUi(
+                "控制: %1 滑块直控(分段执行) | %2 | %3 | %4 | 预览: 半透明实时(按滑块目标, 不受步长影响)",
+                "Control: %1 stepped sliders | %2 | %3 | %4 | Preview: live ghost")
                 .arg(mode_str)
                 .arg(joint_state_str, limits_str, step_str),
             "#F0F0F0");
@@ -1260,7 +1509,17 @@ void JointSliderPanel::load(const rviz_common::Config &config) {
   }
 
   live_preview_enabled_ = true;
-  updateEndEffectorModeUi();
+  QString lang;
+  if (config.mapGetString("language", &lang)) {
+    english_ = (lang.compare("en", Qt::CaseInsensitive) == 0);
+    if (lang_button_) {
+      QSignalBlocker blocker(lang_button_);
+      lang_button_->setChecked(english_);
+    }
+    applyLanguage();
+  } else {
+    updateEndEffectorModeUi();
+  }
 }
 
 void JointSliderPanel::save(rviz_common::Config config) const {
@@ -1268,6 +1527,7 @@ void JointSliderPanel::save(rviz_common::Config config) const {
   config.mapSetValue("end_effector_mode", static_cast<int>(end_effector_mode_.load()));
   config.mapSetValue("joint_step_mrad", joint_step_mrad_);
   config.mapSetValue("gripper_step_tenth_mm", gripper_step_tenth_mm_);
+  config.mapSetValue("language", english_ ? "en" : "zh");
 }
 
 }  // namespace openarmx_joint_slider_panel

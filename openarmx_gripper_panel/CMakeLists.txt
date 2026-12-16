@@ -21,8 +21,10 @@ endif()
 # find dependencies
 find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
+find_package(openarmx_jog_interlock REQUIRED)
 find_package(rclcpp_action REQUIRED)
 find_package(control_msgs REQUIRED)
+find_package(std_msgs REQUIRED)
 find_package(rviz_common REQUIRED)
 find_package(rviz_default_plugins REQUIRED)
 find_package(pluginlib REQUIRED)
@@ -57,9 +59,11 @@ target_link_libraries(${PROJECT_NAME}
 )
 
 ament_target_dependencies(${PROJECT_NAME}
+  openarmx_jog_interlock
   rclcpp
   rclcpp_action
   control_msgs
+  std_msgs
   rviz_common
   rviz_default_plugins
   pluginlib
@@ -90,6 +94,10 @@ install(DIRECTORY resource
 
 # Install documentation
 install(FILES
+  README.md
+  README_CN.md
+  REFERENCE.md
+  REFERENCE_CN.md
   DESTINATION share/${PROJECT_NAME}
 )
 
@@ -98,12 +106,16 @@ pluginlib_export_plugin_description_file(rviz_common plugins/plugin_description.
 
 if(BUILD_TESTING)
   find_package(ament_lint_auto REQUIRED)
+  set(ament_cmake_copyright_FOUND TRUE)
+  set(ament_cmake_cpplint_FOUND TRUE)
+  set(ament_cmake_uncrustify_FOUND TRUE)
   ament_lint_auto_find_test_dependencies()
 endif()
 
 ament_export_include_directories(include)
 ament_export_libraries(${PROJECT_NAME})
 ament_export_dependencies(
+  openarmx_jog_interlock
   rclcpp
   rclcpp_action
   control_msgs

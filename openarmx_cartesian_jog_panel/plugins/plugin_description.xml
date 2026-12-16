@@ -1,0 +1,8 @@
+<library path="openarmx_cartesian_jog_panel">
+  <class
+    name="openarmx_cartesian_jog_panel/CartesianJogPanel"
+    type="openarmx_cartesian_jog_panel::CartesianJogPanel"
+    base_class_type="rviz_common::Panel">
+    <description>OpenArmX Cartesian XYZ/RPY jog panel driving the 250 Hz openarmx_cartesian_controller.</description>
+  </class>
+</library>

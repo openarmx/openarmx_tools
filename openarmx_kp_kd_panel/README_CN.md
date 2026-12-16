@@ -1,82 +1,57 @@
-# 关节 KP/KD 控制面板
+# openarmx_kp_kd_panel
 
-[English](README.md) | 简体中文
+[English](README.md) | [技术详解 (CN)](REFERENCE_CN.md) | [Technical Reference (EN)](REFERENCE.md)
 
-### 概述
-`openarmx_kp_kd_panel` 是一个 RViz2 面板插件，用滑轨实时调整机器人 8 个关节（7 轴手臂 + 夹爪）的 KP（刚度）与 KD（阻尼）。滑轨值会按电机类型自动映射到真实参数范围，并通过 ROS 2 参数服务一次性下发到硬件。
+**版本**：`V6.1`
 
-### 主要特性
-- 手臂/夹爪分组滑轨：手臂 (Joint 1-7) 与夹爪 (Joint 8) 各有独立 KP/KD 滑轨与“恢复默认”按钮
-- 自动范围映射：RS04/RS03/RS00 电机的 KP/KD 上限自动换算，无需手算比例
-- 多控制模式：可选右臂、左臂或双臂，分别连接 `/openarmx_right_hardware_params` 与 `/openarmx_left_hardware_params`
-- 实时状态反馈：状态条显示连接情况、仿真检测结果与应用是否成功
-- 配置持久化：滑轨与控制模式写入 RViz 配置，重开 RViz 自动恢复
-- 适配 UI：面板可滚动，适合小分辨率；按钮/提示颜色区分状态
+## 功能包简介
 
-### 电机与映射范围
-| 关节 | 电机类型 | KP 映射范围 | KD 映射范围 |
+`openarmx_kp_kd_panel` 是面向 OpenArmX 机械臂（J1–J7）与解耦夹爪（J8）的 RViz2 运行时 MIT 刚度（`Kp`）与阻尼（`Kd`）比例调节插件（`openarmx_kp_kd_panel/KpKdPanel`）。面板内置严格的 MIT 模式安全门控、多阶段原子参数写入与回读校验，以及实时控制器诊断核对；所有调节均为运行时生效，**不会写入电机 Flash**。
+
+## 核心特性
+
+- **单页百分比滑块界面**：独立提供机械臂 KP（`0–250%`）、机械臂 KD（`0–200%`）、夹爪 KP（`0–250%`）与夹爪 KD（`0–200%`）滑块，配备一键`恢复默认`与实时关节映射值显示。
+- **与启动默认完全一致的 100% 标称基准**：
+  - **机械臂 J1–J4（`OB04` / `OB03`）**：`Kp = 150.0`；`Kd = 15.0`（J1/J2/J4）、`20.0`（J3）。
+  - **机械臂 J5–J7（`OB00`）**：`Kp = 50.0`；`Kd = 2.5`。
+  - **夹爪 J8（`OB00`）**：`Kp = 50.0`；`Kd = 2.5`。
+- **严格 MIT 模式门控（`MitModeMonitor`）**：持续监控 `controller_manager/list_controllers` 与硬件/控制器诊断数据；检测到 CSP、Speed、控制器冲突或数据过期时，自动禁用全部控件并展示琥珀色横幅提示。
+- **多控制器自动路由与同步**：自动识别增强型 MIT 控制器与旧版硬件参数节点，同步写入 `{left,right}_forward_position_controller`、`{left,right}_cartesian_controller`、`{left,right}_mit_joint_trajectory_controller`、`{left,right}_mit_cartesian_trajectory_controller` 以及独立的 `openarmx_{left,right}_gripper_hardware_params`。
+- **命名空间支持与配置持久化**：支持自定义 ROS 命名空间，并在 `.rviz` 中持久化目标臂选择、滑块百分比与命名空间。
+
+## 快速开始
+
+### 1. 编译
+
+```bash
+source /opt/ros/humble/setup.bash
+colcon build --packages-select openarmx_kp_kd_panel --parallel-workers 2
+source install/setup.bash
+```
+
+### 2. 前置条件
+
+以 **MIT** 模式启动 OpenArmX 控制栈。在 CSP 或 Speed 模式下，面板会自动保持只读锁定状态。
+
+### 3. 在 RViz2 中加载
+
+1. 启动 RViz2。
+2. 点击 **Panels → Add New Panel**。
+3. 选择 **`openarmx_kp_kd_panel/KpKdPanel`** 并点击 **OK**。
+4. 确认模式横幅提示当前允许 MIT 调节，选择`右臂`、`左臂`或`双臂`，拖动滑块后点击`应用KP/KD到所有关节`。
+
+## 关键控件与 100% 标称值一览
+
+| 控件 / 参数 | 取值范围 / 选项 | 默认值 | 100% 标称映射值 |
 | --- | --- | --- | --- |
-| Joint 1-2 | RS04 | 0–5000 | 0–100 |
-| Joint 3-4 | RS03 | 0–5000 | 0–100 |
-| Joint 5-8 | RS00 | 0–500  | 0–5 |
+| 目标机械臂 | `右臂` / `左臂` / `双臂` | `双臂` | — |
+| ROS 命名空间 | 可选前缀字符串 | 空 | 应用于控制器管理器、参数客户端与诊断话题 |
+| 臂部 KP | `0–250%` | `100%` | J1–J4：`150.0`（`OB04`/`OB03`），J5–J7：`50.0`（`OB00`） |
+| 臂部 KD | `0–200%` | `100%` | J1/J2/J4：`15.0`，J3：`20.0`，J5–J7：`2.5` |
+| 夹爪 KP | `0–250%` | `100%` | J8：`50.0`（`OB00`） |
+| 夹爪 KD | `0–200%` | `100%` | J8：`2.5`（`OB00`） |
 
-滑轨范围：手臂 KP 0–1000、手臂 KD 0–100；夹爪 KP 0–1000、夹爪 KD 0–100。面板实时显示映射后的实际值。
-
-### 默认值（面板“恢复默认”按钮）
-- 手臂 KP: 10  → RS04/RS03=50.0，RS00=5.0
-- 手臂 KD: 3   → RS04/RS03=3.0，RS00=0.15
-- 夹爪 KP: 100 → RS00=50.0
-- 夹爪 KD: 50  → RS00=2.5
-
-### 构建与安装
-此包为标准 ROS 2 ament 插件，依赖 `rclcpp`、`rviz_common`、`rviz_rendering`、`pluginlib`、`Qt5 Widgets`。在工作区执行：
-```bash
-colcon build --packages-select openarmx_kp_kd_panel
-```
-编译后 source 工作区（例如 `source install/setup.bash`），RViz 即可加载插件。
-
-### 使用步骤
-1) **确认硬件节点**：确保真实硬件参数节点在运行  
-   - 右臂：`/openarmx_right_hardware_params`  
-   - 左臂：`/openarmx_left_hardware_params`  
-   面板会检测服务是否就绪；若只连上其中一侧会提示“部分连接”。
-2) **在 RViz 添加面板**：`Panels` → `Add New Panel` → 选择 `openarmx_kp_kd_panel` → `KpKdPanel`。
-3) **选择控制模式**：右臂 / 左臂 / 双臂。模式切换会重新检查参数服务器。
-4) **拖动滑轨并查看映射值**：顶部标签实时显示各关节映射后的 KP/KD 数字。
-5) **应用**：点击“应用KP/KD到所有关节”一次性下发 8 轴参数。状态条颜色提示成功/失败/等待。
-6) **仿真模式提示**：若检测到 `fake_hardware`（有 controller_manager 但无 *_hardware_params），按钮会自动禁用并提示 KP/KD 不可用。
-
-### 安全提示
-- 优先从较小的 KP/KD 开始逐步上调，防止振动与噪声
-- 双臂模式下两侧使用同一组滑轨值同时下发
-- 若服务未连通，面板会阻止应用并弹窗提示
-
-### 命令行等效示例
-```bash
-# 将 Joint1 KP 设为 100（右臂示例）
-ros2 param set /openarmx_right_hardware_params kp_joint1 100.0
-
-# 查看右臂所有参数
-ros2 param list /openarmx_right_hardware_params
-```
-
-## 作者
-
-- **魏林栋** (Wei Lindong)
-- 公司：成都长数机器人有限公司
-- 网站：https://openarmx.com/
-
-## 版本
-
-v1.0.0
-
-## 许可证
-
-本作品采用知识共享 署名-非商业性使用-相同方式共享 4.0 国际许可协议 (CC BY-NC-SA 4.0) 进行许可。
-
-版权所有 (c) 2026 成都长数机器人有限公司 (Chengdu Changshu Robot Co., Ltd.)
-
-详情请参阅 [LICENSE_CN.md](LICENSE) 文件或访问：http://creativecommons.org/licenses/by-nc-sa/4.0/
+关于 MIT 模式门控规则、五阶段原子下发状态机、ROS 2 接口明细及自动化测试，请参阅 [REFERENCE_CN.md](REFERENCE_CN.md)。
 
 ---
 
@@ -89,6 +64,7 @@ v1.0.0
 |---------|------|
 | 📧 邮箱 | openarmrobot@gmail.com |
 | 📱 电话/微信 | +86-17746530375 |
-| 🌐 官网 | <https://openarmx.com/> |
-| 📍 地址 | 天津经济技术开发区西区新业八街11号华诚机械厂 |
+| 🌐 官网 | https://openarmx.com/ |
+| 🌐 文档 | http://docs.openarmx.com/ |
+| 📍 地址 | 天津市西青区・稻潮机器人体验基地（明日之城）・天津市人形机器人中心 |
 | 👤 联系人 | 王先生 |

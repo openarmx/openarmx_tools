@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+/build*/
+/install*/
+/log*/
+*.egg-info/
+openarmx_kp_kd_panel/runs/
+*.swp
+.DS_Store
+.vscode/

@@ -58,10 +58,21 @@ install(DIRECTORY resource
   DESTINATION share/${PROJECT_NAME}
 )
 
+install(FILES
+  README.md
+  README_CN.md
+  REFERENCE.md
+  REFERENCE_CN.md
+  DESTINATION share/${PROJECT_NAME}
+)
+
 pluginlib_export_plugin_description_file(rviz_common plugins/plugin_description.xml)
 
 if(BUILD_TESTING)
   find_package(ament_lint_auto REQUIRED)
+  set(ament_cmake_copyright_FOUND TRUE)
+  set(ament_cmake_cpplint_FOUND TRUE)
+  set(ament_cmake_uncrustify_FOUND TRUE)
   ament_lint_auto_find_test_dependencies()
 endif()
 

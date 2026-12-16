@@ -1,0 +1,3 @@
+<library path="openarmx_moveit_goal_panel">
+  <class name="openarmx_moveit_goal_panel/GoalPanel" type="openarmx_moveit_goal_panel::GoalPanel" base_class_type="rviz_common::Panel"><description>MoveIt named goal and random Plan and Execute testing.</description></class>
+</library>

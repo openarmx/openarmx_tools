@@ -1,0 +1,13 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>openarmx_moveit_goal_panel</name><version>0.1.0</version>
+  <description>RViz2 named MoveIt goals and serial random test panel.</description>
+  <maintainer email="openarmrobot@gmail.com">OpenArmX</maintainer><license>CC-BY-NC-SA-4.0</license>
+  <buildtool_depend>ament_cmake</buildtool_depend><depend>qtbase5-dev</depend><depend>rclcpp</depend><depend>rclcpp_action</depend><depend>rcl_interfaces</depend><depend>rviz_common</depend><depend>pluginlib</depend><depend>moveit_msgs</depend><depend>std_msgs</depend><depend>openarmx_interfaces</depend>
+  <test_depend>ament_cmake_pytest</test_depend>
+  <test_depend>ament_cmake_gtest</test_depend>
+  <test_depend>sensor_msgs</test_depend>
+  <test_depend>openarmx_bimanual_moveit_config</test_depend>
+  <test_depend>ament_index_python</test_depend>
+  <export><build_type>ament_cmake</build_type><rviz plugin="${prefix}/plugins/plugin_description.xml"/></export>
+</package>
