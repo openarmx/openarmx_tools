@@ -13,6 +13,8 @@ from control_msgs.action import FollowJointTrajectory, GripperCommand
 from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
 from std_msgs.msg import Float64MultiArray
 
+from openarmx_teach.urdf_limits import URDFLimitMonitor, clamp_trajectory_points
+
 
 async def _wait_for_rclpy_future(rclpy_future):
     """
@@ -407,10 +409,20 @@ class _GripperTopicPublisher:
 
 
 class TrajectoryPlayer(Node):
-    def __init__(self, sync_feedback: bool = False, sync_margin: float = 0.0) -> None:
+    def __init__(
+        self,
+        sync_feedback: bool = False,
+        sync_margin: float = 0.0,
+        clamp_limits: bool = True,
+        robot_description_topic: str = '/robot_description',
+    ) -> None:
         super().__init__('play_joint_trajectory')
         self._trajectory_clients = {}
         self._gripper_clients = {}
+        self._clamp_limits = clamp_limits
+        self._limit_monitor = (
+            URDFLimitMonitor(self, robot_description_topic) if clamp_limits else None
+        )
         # Spin rclpy in background so ActionClient futures progress while asyncio runs.
         self._executor = rclpy.executors.MultiThreadedExecutor()
         self._executor.add_node(self)
@@ -418,6 +430,24 @@ class TrajectoryPlayer(Node):
         self._spin_thread.start()
         self._sync_feedback = sync_feedback
         self._sync_margin = sync_margin
+
+    def clamp_points_if_enabled(self, joint_names: List[str], points: List[Dict]) -> List[Dict]:
+        if not self._clamp_limits or self._limit_monitor is None:
+            return points
+        limits = self._limit_monitor.wait_for_limits(timeout_sec=1.5)
+        if not limits:
+            self.get_logger().warning(
+                f'URDF joint limits not received from {self._limit_monitor.topic}; '
+                'playing raw trajectory without clamping.'
+            )
+            return points
+        clamped_points, stats = clamp_trajectory_points(joint_names, points, limits)
+        if stats.has_clamps():
+            self.get_logger().warning(
+                f'Clamped {stats.total_clamps()} out-of-limit waypoint sample(s) to URDF bounds before playback:\n'
+                + '\n'.join(stats.format_summary())
+            )
+        return clamped_points
 
     def shutdown(self) -> None:
         try:
@@ -445,6 +475,8 @@ class TrajectoryPlayer(Node):
         if not self._trajectory_clients and not self._gripper_clients:
             self.get_logger().error('No action clients configured')
             return False
+
+        points = self.clamp_points_if_enabled(joint_names, points)
 
         # Auto-group joints by canonical order (joint1..joint7)
         left_arm_joints = [f'openarmx_left_joint{i}' for i in range(1, 8) if f'openarmx_left_joint{i}' in joint_names]
@@ -516,6 +548,7 @@ class TrajectoryPlayer(Node):
 
     def play_single_controller(self, controller_name: str, joint_names: List[str], points: List[Dict], rate_scale: float = 1.0) -> bool:
         """Play trajectory using a single controller."""
+        points = self.clamp_points_if_enabled(joint_names, points)
         if controller_name in self._trajectory_clients:
             # Run async function
             loop = asyncio.new_event_loop()
@@ -554,6 +587,8 @@ def main() -> None:
     parser.add_argument('--gripper-mode', choices=['auto', 'action', 'topic'], default='auto',
                         help='Gripper interface mode: auto (action without prefix, topic with prefix), action, or topic')
     parser.add_argument('--arm-prefix', type=str, nargs='+', default=[''], help='Namespace prefix(es) for target robot(s). Use multiple to broadcast to several robots simultaneously (e.g. --arm-prefix robot1 robot2). Leave empty for single robot without namespace.')
+    parser.add_argument('--robot-description-topic', default='', help='URDF topic for joint limit clamping (default: /robot_description or /<first-arm-prefix>/robot_description)')
+    parser.add_argument('--no-clamp-limits', action='store_true', help='Disable automatic URDF joint-limit clamping before playback')
     args = parser.parse_args()
 
     data = load_yaml(args.file)
@@ -599,12 +634,23 @@ def main() -> None:
     # Deduplicate and normalize prefixes
     prefixes = list(dict.fromkeys(normalize_prefix(p) for p in args.arm_prefix))
 
+    first_prefix = prefixes[0] if prefixes else ''
+    desc_topic = args.robot_description_topic or (
+        f'{first_prefix}/robot_description' if first_prefix else '/robot_description'
+    )
+    clamp_limits = not args.no_clamp_limits
+
     exit_code = 0
     try:
         if args.action:
             # Single-action mode: only makes sense for one prefix
-            prefix = prefixes[0] if prefixes else ''
-            player = TrajectoryPlayer(sync_feedback=args.sync_feedback, sync_margin=args.sync_margin)
+            prefix = first_prefix
+            player = TrajectoryPlayer(
+                sync_feedback=args.sync_feedback,
+                sync_margin=args.sync_margin,
+                clamp_limits=clamp_limits,
+                robot_description_topic=desc_topic,
+            )
             action_name = args.action
             if prefix and not action_name.startswith(prefix):
                 if not action_name.startswith('/'):
@@ -621,7 +667,12 @@ def main() -> None:
                 exit_code = 1
         else:
             # Multi-robot broadcast mode: one TrajectoryPlayer with all robots' controllers registered
-            player = TrajectoryPlayer(sync_feedback=args.sync_feedback, sync_margin=args.sync_margin)
+            player = TrajectoryPlayer(
+                sync_feedback=args.sync_feedback,
+                sync_margin=args.sync_margin,
+                clamp_limits=clamp_limits,
+                robot_description_topic=desc_topic,
+            )
 
             for prefix in prefixes:
                 tag = prefix.lstrip('/') or 'default'

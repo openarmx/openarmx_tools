@@ -15,6 +15,8 @@ from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 from sensor_msgs.msg import JointState
 
+from openarmx_teach.urdf_limits import ClampStats, URDFLimitMonitor, clamp_positions
+
 
 def getch(timeout_sec: float = 0.1) -> Optional[str]:
     fd = sys.stdin.fileno()
@@ -68,11 +70,22 @@ class JointStatesBuffer:
 
 
 class JointStatesRecorder(Node):
-    def __init__(self, joint_states_topic: str, rate_hz: float) -> None:
+    def __init__(
+        self,
+        joint_states_topic: str,
+        rate_hz: float,
+        clamp_limits: bool = True,
+        robot_description_topic: str = '/robot_description',
+    ) -> None:
         super().__init__('record_joint_states_always')
         self.buffer = JointStatesBuffer()
         self.subscription = self.create_subscription(
             JointState, joint_states_topic, self._on_joint_state, 10
+        )
+        self.clamp_limits = clamp_limits
+        self.clamp_stats = ClampStats()
+        self.limit_monitor: Optional[URDFLimitMonitor] = (
+            URDFLimitMonitor(self, robot_description_topic) if clamp_limits else None
         )
         self.is_recording = False
         self._accumulated_time = 0.0
@@ -95,6 +108,7 @@ class JointStatesRecorder(Node):
     def clear_points(self) -> None:
         with self.buffer.lock:
             self.buffer.points.clear()
+            self.clamp_stats.reset()
             self._accumulated_time = 0.0
             self._segment_start = time.monotonic() if self.is_recording else None
 
@@ -102,6 +116,7 @@ class JointStatesRecorder(Node):
         self.buffer.update(msg)
 
     def _on_timer(self) -> None:
+        limits = self.limit_monitor.get_limits() if self.limit_monitor is not None else {}
         with self.buffer.lock:
             if not self.is_recording or self.buffer.last_msg is None:
                 return
@@ -109,6 +124,8 @@ class JointStatesRecorder(Node):
                 self.buffer.joint_names = list(self.buffer.last_msg.name)
             name_to_pos = dict(zip(self.buffer.last_msg.name, self.buffer.last_msg.position))
             snap = [float(name_to_pos.get(n, 0.0)) for n in self.buffer.joint_names]
+            if self.clamp_limits and limits:
+                snap = clamp_positions(self.buffer.joint_names, snap, limits, self.clamp_stats)
             now = time.monotonic()
             elapsed = self._accumulated_time
             if self._segment_start is not None:
@@ -119,6 +136,20 @@ class JointStatesRecorder(Node):
             else:
                 elapsed = max(elapsed, self.timer_period)
             self.buffer.points.append((elapsed, snap))
+
+    def snapshot_for_save(self) -> Tuple[List[str], List[Tuple[float, List[float]]], bool, List[str]]:
+        limits = self.limit_monitor.get_limits() if self.limit_monitor is not None else {}
+        with self.buffer.lock:
+            names_copy = list(self.buffer.joint_names)
+            points_copy = [(t, list(p)) for t, p in self.buffer.points]
+            if self.clamp_limits and limits:
+                # Final pass ensures any points recorded before /robot_description arrived are also clamped.
+                points_copy = [
+                    (t, clamp_positions(names_copy, p, limits, self.clamp_stats))
+                    for t, p in points_copy
+                ]
+            summary = self.clamp_stats.format_summary()
+        return names_copy, points_copy, bool(limits), summary
 
 
 def save_yaml(file_path: str, joint_names: List[str], points: List[Tuple[float, List[float]]]) -> None:
@@ -147,6 +178,8 @@ def main() -> None:
     parser.add_argument('--arm-prefix', default='', help='ROS namespace prefix (e.g. robot1); auto-constructs topic as /<namespace>/joint_states')
     parser.add_argument('--outfile', default='', help='Output YAML file path')
     parser.add_argument('--rate', type=float, default=10.0, help='Recording rate in Hz when running')
+    parser.add_argument('--robot-description-topic', default='', help='URDF topic for joint limit clamping (default: /robot_description or /<arm-prefix>/robot_description)')
+    parser.add_argument('--no-clamp-limits', action='store_true', help='Disable URDF joint-limit clamping and save raw /joint_states values')
     args = parser.parse_args()
 
     # Resolve topic: explicit --topic wins, otherwise derive from --arm-prefix
@@ -158,8 +191,23 @@ def main() -> None:
     else:
         topic = '/joint_states'
 
+    if args.robot_description_topic:
+        desc_topic = args.robot_description_topic
+    elif args.arm_prefix:
+        ns = args.arm_prefix.strip('/')
+        desc_topic = f'/{ns}/robot_description'
+    else:
+        desc_topic = '/robot_description'
+
+    clamp_limits = not args.no_clamp_limits
+
     rclpy.init()
-    node = JointStatesRecorder(topic, args.rate)
+    node = JointStatesRecorder(
+        topic,
+        args.rate,
+        clamp_limits=clamp_limits,
+        robot_description_topic=desc_topic,
+    )
     executor = SingleThreadedExecutor()
     executor.add_node(node)
 
@@ -172,6 +220,14 @@ def main() -> None:
     spin_thread = threading.Thread(target=_spin_worker, daemon=True)
     spin_thread.start()
     print(f'Subscribing to: {topic}')
+    if clamp_limits and node.limit_monitor is not None:
+        limits = node.limit_monitor.wait_for_limits(timeout_sec=1.0)
+        if limits:
+            print(f'URDF joint limit clamping enabled ({len(limits)} bounded joints from {desc_topic})')
+        else:
+            print(f'[WARN] No URDF received yet on {desc_topic}; will keep listening and clamp once available.')
+    else:
+        print('URDF joint limit clamping disabled (--no-clamp-limits).')
 
     print('Controls:')
     print('- SPACE: start/stop recording toggle')
@@ -206,9 +262,13 @@ def main() -> None:
                 if prompt_confirm('Save and quit?'):
                     node.set_recording(False)
                     out = args.outfile or default_filename()
-                    with node.buffer.lock:
-                        names_copy = list(node.buffer.joint_names)
-                        points_copy = list(node.buffer.points)
+                    names_copy, points_copy, limits_loaded, clamp_summary = node.snapshot_for_save()
+                    if clamp_limits and not limits_loaded:
+                        print(f'[WARN] Never received URDF from {desc_topic}; saved raw unclamped positions.')
+                    elif clamp_summary:
+                        print('[WARN] Clamped out-of-limit samples to URDF bounds before saving:')
+                        for line in clamp_summary:
+                            print(line)
                     save_yaml(out, names_copy, points_copy)
                     print(f'Saved to {out}')
                     break
