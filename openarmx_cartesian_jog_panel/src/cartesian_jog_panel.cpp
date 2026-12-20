@@ -161,6 +161,8 @@ CartesianJogPanel::~CartesianJogPanel()
   }
   ros_jog_timer_.reset();
   marker_timer_.reset();
+  current_pose_subs_[0].reset();
+  current_pose_subs_[1].reset();
   channels_[0].reset();
   channels_[1].reset();
   marker_publisher_.reset();
@@ -193,6 +195,11 @@ void CartesianJogPanel::onInitialize()
     auto publisher = tf_node_->create_publisher<geometry_msgs::msg::PoseStamped>(
       side + "_cartesian_controller/target_pose", rt_qos);
     channels_[i] = std::make_unique<Channel>(*tf_node_, side, publisher);
+    current_pose_subs_[i] = tf_node_->create_subscription<geometry_msgs::msg::PoseStamped>(
+      side + "_cartesian_controller/current_pose", rclcpp::QoS(1).best_effort(),
+      [this, i](const geometry_msgs::msg::PoseStamped::SharedPtr msg) {
+        onCurrentPose(i, msg);
+      });
   }
 
   tf_buffer_ = std::make_shared<tf2_ros::Buffer>(tf_node_->get_clock());
@@ -545,7 +552,8 @@ void CartesianJogPanel::createLayout()
   tool_frame_selector_->setEditable(true);
   tool_frame_selector_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
   tool_frame_selector_->setMinimumContentsLength(10);
-  tool_frame_selector_->addItems({"openarmx_left_link7_pico", "openarmx_left_hand_tcp"});
+  tool_frame_selector_->addItems(
+    {"openarmx_left_link7_pico", "openarmx_left_tool", "openarmx_left_hand_tcp"});
   tool_frame_selector_->setProperty("left_saved_frame", "openarmx_left_link7_pico");
   tool_frame_selector_->setProperty("right_saved_frame", "openarmx_right_link7_pico");
   frame_layout->addRow(tool_frame_row_label_, tool_frame_selector_);
@@ -770,9 +778,19 @@ void CartesianJogPanel::setHeld(Axis axis, double sign, bool held)
         return;
       }
       tf2::Transform cur_tf;
+      ControllerPoseSample ctrl_sample;
       {
         std::lock_guard<std::mutex> tf_lock(tf_mutex_);
         cur_tf = latest_tf_;
+        ctrl_sample = ctrl_current_poses_[next_side];
+      }
+      if (tf_buffer_) {
+        try {
+          const auto live_tf = tf_buffer_->lookupTransform(
+            selectedBaseFrame(), selectedToolFrame(), tf2::TimePointZero);
+          tf2::fromMsg(live_tf.transform, cur_tf);
+        } catch (const tf2::TransformException &) {
+        }
       }
       if (blocked_direction_valid_ &&
           blocked_side_ == next_side &&
@@ -784,10 +802,16 @@ void CartesianJogPanel::setHeld(Axis axis, double sign, bool held)
       } else {
         blocked_direction_valid_ = false;
       }
-      desired_pose_ = cur_tf;
+      const auto now_steady = std::chrono::steady_clock::now();
+      const bool ctrl_pose_fresh =
+        (backend_state_ == BackendState::Active) && ctrl_sample.valid &&
+        (now_steady - ctrl_sample.arrival <= std::chrono::milliseconds(250));
       rt_tool_to_tip_.setIdentity();
       rt_ctrl_base_to_sel_base_.setIdentity();
-      rt_controller_base_frame_ = kControllerBaseFrame;
+      rt_controller_base_frame_ =
+        (ctrl_pose_fresh && !ctrl_sample.frame_id.empty())
+          ? ctrl_sample.frame_id
+          : kControllerBaseFrame;
       if (tf_buffer_) {
         const std::string tip_frame =
           std::string("openarmx_") + (next_side == 0 ? "left" : "right") + "_link7_pico";
@@ -808,9 +832,19 @@ void CartesianJogPanel::setHeld(Axis axis, double sign, bool held)
             tf2::fromMsg(tf_msg.transform, rt_ctrl_base_to_sel_base_);
           } catch (const tf2::TransformException &) {
             rt_ctrl_base_to_sel_base_.setIdentity();
-            rt_controller_base_frame_ = sel_base;
+            if (!ctrl_pose_fresh) {
+              rt_controller_base_frame_ = sel_base;
+            }
           }
         }
+      }
+      if (ctrl_pose_fresh) {
+        // Bumplessly anchor to the RT controller's own FK(q_ref_) so MIT gravity sag
+        // or tracking_leash offset never pulls the arm backward on press / axis switch.
+        desired_pose_ =
+          rt_ctrl_base_to_sel_base_.inverse() * ctrl_sample.pose * rt_tool_to_tip_.inverse();
+      } else {
+        desired_pose_ = cur_tf;
       }
       nonconverged_stop_ = same_blocked_repress;
       session_active_ = true;
@@ -925,9 +959,13 @@ void CartesianJogPanel::rosJogTick()
     return;
   }
   bool tf_ok = false;
+  tf2::Transform cur_tf;
+  std::array<ControllerPoseSample, 2> ctrl_samples{};
   {
     std::lock_guard<std::mutex> tf_lock(tf_mutex_);
     tf_ok = latest_tf_available_;
+    cur_tf = latest_tf_;
+    ctrl_samples = ctrl_current_poses_;
   }
 
   bool do_jog = false;
@@ -943,10 +981,38 @@ void CartesianJogPanel::rosJogTick()
       double dt = std::chrono::duration<double>(now - last_tick_).count();
       last_tick_ = now;
       dt = cartesian::tickSeconds(dt);
+      side = std::clamp(jog_side_, 0, 1);
       if (!nonconverged_stop_) {
         integrateDesiredPose(dt);
+        // Tether open-loop integrated target within the controller's feedback horizon (80 mm / 20 deg)
+        // so holding a button into a workspace or joint limit in best_effort mode never winds up far ahead.
+        constexpr double kMaxLinearLeadM = 0.08;
+        constexpr double kMaxAngularLeadRad = 0.35;
+        const auto & cs = ctrl_samples[side];
+        const bool cs_fresh =
+          (backend_state_ == BackendState::Active) && cs.valid &&
+          (now - cs.arrival <= std::chrono::milliseconds(250));
+        const tf2::Transform ref_pose = cs_fresh
+          ? (rt_ctrl_base_to_sel_base_.inverse() * cs.pose * rt_tool_to_tip_.inverse())
+          : cur_tf;
+        const tf2::Vector3 dp = desired_pose_.getOrigin() - ref_pose.getOrigin();
+        const double dp_len = dp.length();
+        if (std::isfinite(dp_len) && dp_len > kMaxLinearLeadM) {
+          desired_pose_.setOrigin(ref_pose.getOrigin() + dp * (kMaxLinearLeadM / dp_len));
+        }
+        const tf2::Quaternion q_ref_r = ref_pose.getRotation().normalized();
+        tf2::Quaternion q_des_r = desired_pose_.getRotation().normalized();
+        double dot = q_ref_r.x() * q_des_r.x() + q_ref_r.y() * q_des_r.y() +
+          q_ref_r.z() * q_des_r.z() + q_ref_r.w() * q_des_r.w();
+        if (dot < 0.0) {
+          q_des_r = tf2::Quaternion(-q_des_r.x(), -q_des_r.y(), -q_des_r.z(), -q_des_r.w());
+          dot = -dot;
+        }
+        const double ang = 2.0 * std::acos(std::clamp(dot, 0.0, 1.0));
+        if (std::isfinite(ang) && ang > kMaxAngularLeadRad) {
+          desired_pose_.setRotation(q_ref_r.slerp(q_des_r, kMaxAngularLeadRad / ang).normalized());
+        }
       }
-      side = std::clamp(jog_side_, 0, 1);
       desired = desired_pose_;
       tool_to_tip = rt_tool_to_tip_;
       base_xf = rt_ctrl_base_to_sel_base_;
@@ -1365,8 +1431,8 @@ void CartesianJogPanel::onArmChanged(int)
   const bool right = arm_selector_->currentIndex() == 1;
   tool_frame_selector_->clear();
   tool_frame_selector_->addItems(right ?
-    QStringList{"openarmx_right_link7_pico", "openarmx_right_hand_tcp"} :
-    QStringList{"openarmx_left_link7_pico", "openarmx_left_hand_tcp"});
+    QStringList{"openarmx_right_link7_pico", "openarmx_right_tool", "openarmx_right_hand_tcp"} :
+    QStringList{"openarmx_left_link7_pico", "openarmx_left_tool", "openarmx_left_hand_tcp"});
   const QString saved = tool_frame_selector_->property(
     right ? "right_saved_frame" : "left_saved_frame").toString();
   if (!saved.isEmpty()) {
@@ -1462,6 +1528,34 @@ std::string CartesianJogPanel::selectedBaseFrame() const
 bool CartesianJogPanel::anyHeld() const
 {
   return std::any_of(held_.begin(), held_.end(), [](double value) { return std::abs(value) > 0.5; });
+}
+
+void CartesianJogPanel::onCurrentPose(
+  int side, const geometry_msgs::msg::PoseStamped::SharedPtr message)
+{
+  if (!message || side < 0 || side > 1) {
+    return;
+  }
+  const auto & p = message->pose.position;
+  const auto & o = message->pose.orientation;
+  if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) ||
+      !std::isfinite(o.x) || !std::isfinite(o.y) || !std::isfinite(o.z) || !std::isfinite(o.w))
+  {
+    return;
+  }
+  tf2::Quaternion q(o.x, o.y, o.z, o.w);
+  const double n2 = q.length2();
+  if (!std::isfinite(n2) || n2 < 1e-12) {
+    return;
+  }
+  q.normalize();
+  std::lock_guard<std::mutex> lock(tf_mutex_);
+  auto & dst = ctrl_current_poses_[static_cast<std::size_t>(side)];
+  dst.pose.setOrigin(tf2::Vector3(p.x, p.y, p.z));
+  dst.pose.setRotation(q);
+  dst.frame_id = message->header.frame_id.empty() ? kControllerBaseFrame : message->header.frame_id;
+  dst.arrival = std::chrono::steady_clock::now();
+  dst.valid = true;
 }
 
 void CartesianJogPanel::onDiagnostics(const std_msgs::msg::Float64MultiArray::SharedPtr message)

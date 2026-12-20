@@ -23,12 +23,12 @@
 
 ### 1.2 位姿快照与坐标系变换
 
-点动开始瞬间，面板采集三组 TF 变换快照：
-- `desired_pose_` ← `sel_base -> sel_tool`
+点动开始瞬间，面板采集 TF 变换并优先对齐控制器内部保持位姿：
 - `rt_tool_to_tip_` ← `sel_tool -> openarmx_<side>_link7_pico`
 - `rt_ctrl_base_to_sel_base_` ← `openarmx_body_link0 -> sel_base`（若不可查则退化为在 `sel_base` 下发布）
+- `desired_pose_` ← 当目标臂处于 `Active` 且 `<side>_cartesian_controller/current_pose` 新鲜（`<= 250 ms`）时，直接换算自控制器 `current_pose`（`rt_ctrl_base_to_sel_base_^-1 * current_pose * rt_tool_to_tip_^-1`），消除 MIT 重力下垂或 `tracking_leash` 偏差造成的起手回退；否则回退至实时 TF `sel_base -> sel_tool`
 
-每个 5 ms 周期按参考模式累加增量：
+每个 5 ms 周期按参考模式累加增量（并相对当前参考位姿限制最大开环超前包络 `80 mm / 0.35 rad`，防止 `best_effort` 模式下顶住限位目标跑飞）：
 - **Base Frame 模式**：`p += trans`，`q = rot * q`
 - **Tool Frame 模式**：`p += quatRotate(q, trans)`，`q = q * rot`
 - 最终下发给控制器的末端目标：`tip_target = rt_ctrl_base_to_sel_base_ * desired_pose_ * rt_tool_to_tip_`。
@@ -55,6 +55,7 @@
 
 | 类型 | 名称 | 消息 / 服务类型 | QoS / 说明 |
 | --- | --- | --- | --- |
+| 订阅 | `{left,right}_cartesian_controller/current_pose` | `geometry_msgs/msg/PoseStamped` | `KeepLast(1)`、`BestEffort`，用于无扰起点对齐与超前限幅 |
 | 订阅 | `{left,right}_cartesian_controller/diagnostics` | `std_msgs/msg/Float64MultiArray` | `KeepLast(1)`、`BestEffort`，随目标臂动态切换 |
 | 服务客户端 | `controller_manager/list_controllers` | `controller_manager_msgs/srv/ListControllers` | 每 300 ms 轮询 |
 
@@ -62,7 +63,7 @@
 
 ### 2.3 TF 坐标系与持久化配置键
 
-- **常用 TF 坐标系**：`openarmx_body_link0`、`world`、`openarmx_{left,right}_link7_pico`、`openarmx_{left,right}_hand_tcp`（支持自定义输入）。
+- **常用 TF 坐标系**：`openarmx_body_link0`、`world`、`openarmx_{left,right}_link7_pico`、`openarmx_{left,right}_tool`、`openarmx_{left,right}_hand_tcp`（支持自定义输入）。
 - **RViz 持久化键**：`arm`、`base_frame`、`linear_speed_tenth_mm_s`、`angular_speed_tenth_deg_s`、`left_tool_frame`、`right_tool_frame`、`show_base_frame`、`show_tool_frame`、`highlight_jog_reference`、`show_xyz_axis_labels`。
 
 ## 3. 构建与测试

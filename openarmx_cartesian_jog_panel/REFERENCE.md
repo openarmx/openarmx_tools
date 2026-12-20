@@ -23,12 +23,12 @@ To keep high-frequency target streaming isolated from Qt UI redraws:
 
 ### 1.2 Pose Snapshot & Coordinate Transformation
 
-When a jog button is pressed, the panel snapshots three TF transforms:
-- `desired_pose_` ← TF `sel_base -> sel_tool`
+When a jog button is pressed, the panel snapshots the frame transforms and aligns bumplessly to the controller's held pose:
 - `rt_tool_to_tip_` ← TF `sel_tool -> openarmx_<side>_link7_pico`
 - `rt_ctrl_base_to_sel_base_` ← TF `openarmx_body_link0 -> sel_base` (falls back to publishing in `sel_base` if unavailable)
+- `desired_pose_` ← when `BackendState::Active` and `<side>_cartesian_controller/current_pose` is fresh (`<= 250 ms`), converted directly from `current_pose` (`rt_ctrl_base_to_sel_base_^-1 * current_pose * rt_tool_to_tip_^-1`) to eliminate MIT gravity-sag / `tracking_leash` pull-back on press; otherwise falls back to live TF `sel_base -> sel_tool`
 
-At every 5 ms tick:
+At every 5 ms tick (tethered within an `80 mm / 0.35 rad` lead envelope relative to the live reference pose so holding into a boundary in `best_effort` mode never winds up far ahead):
 - **Base Frame mode**: `p += trans`, `q = rot * q`
 - **Tool Frame mode**: `p += quatRotate(q, trans)`, `q = q * rot`
 - Published tip target: `tip_target = rt_ctrl_base_to_sel_base_ * desired_pose_ * rt_tool_to_tip_`.
@@ -55,6 +55,7 @@ Subscribes dynamically to `<active_controller>/diagnostics` (`std_msgs/msg/Float
 
 | Kind | Name | Type | QoS / Notes |
 | --- | --- | --- | --- |
+| Sub | `{left,right}_cartesian_controller/current_pose` | `geometry_msgs/msg/PoseStamped` | `KeepLast(1)`, `BestEffort`; bumpless start-pose seeding & lead tether |
 | Sub | `{left,right}_cartesian_controller/diagnostics` | `std_msgs/msg/Float64MultiArray` | `KeepLast(1)`, `BestEffort`; bound dynamically to selected arm |
 | Service Client | `controller_manager/list_controllers` | `controller_manager_msgs/srv/ListControllers` | Polled every 300 ms |
 
@@ -62,7 +63,7 @@ No ROS parameters or actions are declared.
 
 ### 2.3 TF Frames & RViz Config Keys
 
-- **Standard TF Frames**: `openarmx_body_link0`, `world`, `openarmx_{left,right}_link7_pico`, `openarmx_{left,right}_hand_tcp` (or custom frame names).
+- **Standard TF Frames**: `openarmx_body_link0`, `world`, `openarmx_{left,right}_link7_pico`, `openarmx_{left,right}_tool`, `openarmx_{left,right}_hand_tcp` (or custom frame names).
 - **RViz Config Persistence**: `arm`, `base_frame`, `linear_speed_tenth_mm_s`, `angular_speed_tenth_deg_s`, `left_tool_frame`, `right_tool_frame`, `show_base_frame`, `show_tool_frame`, `highlight_jog_reference`, `show_xyz_axis_labels`.
 
 ## 3. Build & Testing

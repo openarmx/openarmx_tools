@@ -91,6 +91,7 @@ private:
   void ensureMarkerDisplay();
   void updateControlAvailability();
   void showBusy(openarmx_jog_interlock::Source source);
+  void onCurrentPose(int side, const geometry_msgs::msg::PoseStamped::SharedPtr message);
   void onDiagnostics(const std_msgs::msg::Float64MultiArray::SharedPtr message);
   void refreshConnectionStatusText();
   void setStatus(const QString & text, bool error = false);
@@ -111,10 +112,20 @@ private:
   bool cm_state_valid_{false};
   int rt_blocked_ticks_{0};
 
+  struct ControllerPoseSample
+  {
+    tf2::Transform pose{tf2::Transform::getIdentity()};
+    std::string frame_id{"openarmx_body_link0"};
+    std::chrono::steady_clock::time_point arrival{};
+    bool valid{false};
+  };
+
   std::shared_ptr<tf2_ros::Buffer> tf_buffer_;
   std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
   rclcpp::Node::SharedPtr tf_node_;
   rclcpp::executors::SingleThreadedExecutor::SharedPtr tf_executor_;
+  std::array<rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr, 2> current_pose_subs_{};
+  std::array<ControllerPoseSample, 2> ctrl_current_poses_{};
   rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr marker_publisher_;
   rclcpp::TimerBase::SharedPtr marker_timer_;
   rclcpp::TimerBase::SharedPtr ros_jog_timer_;
