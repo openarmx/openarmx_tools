@@ -17,7 +17,7 @@
   <name>openarmx_kp_kd_panel</name>
   <version>0.1.0</version>
   <description>RViz2面板：动态调整机器人关节KP/KD参数（刚度和阻尼）。支持8个关节的参数实时调整。</description>
-  <maintainer email="openarmrobot@gmail.com">Chengdu Changshu Robot Co., Ltd</maintainer>
+  <maintainer email="wangxunyue1@163.com">Chengdu Changshu Robot Co., Ltd</maintainer>
   <license>CC-BY-NC-SA-4.0</license>
 
   <buildtool_depend>ament_cmake</buildtool_depend>

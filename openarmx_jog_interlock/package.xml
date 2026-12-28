@@ -3,7 +3,7 @@
   <name>openarmx_jog_interlock</name>
   <version>0.1.0</version>
   <description>Shared Cartesian jog math, command activity and local ownership for OpenArmX jog clients</description>
-  <maintainer email="openarmrobot@gmail.com">OpenArmX</maintainer>
+  <maintainer email="wangxunyue1@163.com">OpenArmX</maintainer>
   <license>CC-BY-NC-SA-4.0</license>
   <buildtool_depend>ament_cmake</buildtool_depend>
   <depend>rclcpp</depend>

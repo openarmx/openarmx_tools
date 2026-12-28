@@ -5,7 +5,7 @@
   <version>1.0.0</version>
   <description>OpenArmX RViz panel for VR IK enable override.</description>
 
-  <maintainer email="openarmrobot@gmail.com">Chengdu Changshu Robot Co., Ltd</maintainer>
+  <maintainer email="wangxunyue1@163.com">Chengdu Changshu Robot Co., Ltd</maintainer>
   <license>CC-BY-NC-SA-4.0</license>
 
   <buildtool_depend>ament_cmake</buildtool_depend>

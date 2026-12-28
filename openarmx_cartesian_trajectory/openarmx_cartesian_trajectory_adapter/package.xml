@@ -3,7 +3,7 @@
   <name>openarmx_cartesian_trajectory_adapter</name>
   <version>0.1.0</version>
   <description>Standalone Cartesian trajectory action server layered over an existing FollowJointTrajectory action.</description>
-  <maintainer email="openarmrobot@gmail.com">OpenArmX</maintainer>
+  <maintainer email="wangxunyue1@163.com">OpenArmX</maintainer>
   <license>Apache-2.0</license>
   <buildtool_depend>ament_cmake</buildtool_depend>
   <depend>control_msgs</depend>

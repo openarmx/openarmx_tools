@@ -5,7 +5,7 @@
   <version>0.1.0</version>
   <description>RViz2 panel with sliders to control OpenArmX bimanual joints and grippers.</description>
 
-  <maintainer email="openarmrobot@gmail.com">Chengdu Changshu Robot Co., Ltd</maintainer>
+  <maintainer email="wangxunyue1@163.com">Chengdu Changshu Robot Co., Ltd</maintainer>
   <license>OpenArmX Research and Education License</license>
 
   <buildtool_depend>ament_cmake</buildtool_depend>

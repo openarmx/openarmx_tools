@@ -51,7 +51,7 @@ For detailed architecture, startup safety behavior, and build configuration, see
 
 | Contact | Information |
 |---------|-------------|
-| 📧 Email | openarmrobot@gmail.com |
+| 📧 Email | wangxunyue1@163.com |
 | 📱 Phone / WeChat | +86-17746530375 |
 | 🌐 Website | https://openarmx.com/ |
 | 🌐 Documentation | http://docs.openarmx.com/ |

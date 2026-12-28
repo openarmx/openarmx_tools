@@ -19,7 +19,7 @@
   <version>1.0.0</version>
   <description>OpenArm夹爪控制面板 - RViz插件,用于在MoveIt中控制单/双夹爪</description>
 
-  <maintainer email="openarmrobot@gmail.com">Chengdu Changshu Robot Co., Ltd</maintainer>
+  <maintainer email="wangxunyue1@163.com">Chengdu Changshu Robot Co., Ltd</maintainer>
   <license>CC-BY-NC-SA-4.0</license>
 
   <buildtool_depend>ament_cmake</buildtool_depend>

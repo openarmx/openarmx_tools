@@ -102,7 +102,7 @@ Scaled values are computed as `clamp(nominal[i] * pct / 100.0, hw_min, hw_max)`.
 
 | Contact | Information |
 |---------|-------------|
-| 📧 Email | openarmrobot@gmail.com |
+| 📧 Email | wangxunyue1@163.com |
 | 📱 Phone / WeChat | +86-17746530375 |
 | 🌐 Website | https://openarmx.com/ |
 | 🌐 Documentation | http://docs.openarmx.com/ |

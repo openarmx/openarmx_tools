@@ -3,7 +3,7 @@
   <name>openarmx_cartesian_trajectory_action</name>
   <version>0.1.0</version>
   <description>Cartesian trajectory action wrapper for OpenArmX CartesianTrajectoryController.</description>
-  <maintainer email="openarmrobot@gmail.com">OpenArmX</maintainer>
+  <maintainer email="wangxunyue1@163.com">OpenArmX</maintainer>
   <license>CC-BY-NC-SA-4.0</license>
   <buildtool_depend>ament_cmake</buildtool_depend>
   <depend>control_msgs</depend>
