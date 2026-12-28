@@ -85,7 +85,7 @@ struct Channel::Impl {
             const auto last = sent.begin() + std::min(next, sent.size());
             if (name == side + "_controller_mux" && std::find(sent.begin(), last, *msg) != last) return;
           }
-          if (name == "vla_jog_worker")
+          if (name == "web_gui_jog_worker" || name == "vla_jog_worker")
             sender = Source::Web;
           else if (name == "openarmx_cartesian_jog_panel_tf_node" || name == "gripper_panel_node")
             sender = Source::Rviz;

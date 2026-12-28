@@ -29,7 +29,7 @@
   - 仅在首次遇到新 GID 时调用 `node.get_publishers_info_by_topic(topic)` 并缓存节点名；若 DDS 尚未完成节点发现（返回 `_NODE_NAME_UNKNOWN_`），会立即生效拦截，并以 `100 ms` 节流间隔重试解析。
 - **四合一 Mux 重发滤除**：对 `PoseStamped` 通道，`publish()` 会将最近发送的 32 帧位姿写入环形缓存（`std::array<Pose, 32>`）。当四合一调度器 `<side>_controller_mux` 在切入控制器时补发同一帧最近位姿，若命中缓存则直接忽略，避免误判为外部抢占。
 - **竞争来源分类**：
-  - `vla_jog_worker` → `Source::Web`
+  - `web_gui_jog_worker`（兼容旧名 `vla_jog_worker`）→ `Source::Web`
   - `openarmx_cartesian_jog_panel_tf_node` 或 `gripper_panel_node` → `Source::Rviz`
   - 其他发布者（在既有占线窗口未过期时排除 `<side>_controller_mux`）→ `Source::Other`
 - **占线窗口与中断锁存**：

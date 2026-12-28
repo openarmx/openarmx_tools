@@ -29,7 +29,7 @@
   - When a new GID is observed, the observer queries `node.get_publishers_info_by_topic(topic)` once and caches the node name. If DDS has not yet populated the node name (`_NODE_NAME_UNKNOWN_`), the channel still blocks immediately and retries name lookup at a bounded `100 ms` interval.
 - **Four-in-one mux echo filtering**: For `PoseStamped` channels, `publish()` records the last 32 sent poses in a ring buffer (`std::array<Pose, 32>`). If a message from `<side>_controller_mux` matches any entry in that buffer, it is ignored so mux switching does not self-interrupt the active jog client.
 - **Source classification**:
-  - `vla_jog_worker` → `Source::Web`
+  - `web_gui_jog_worker` (or legacy `vla_jog_worker`) → `Source::Web`
   - `openarmx_cartesian_jog_panel_tf_node` or `gripper_panel_node` → `Source::Rviz`
   - Any other publisher (excluding `<side>_controller_mux` while an existing activity window is still live) → `Source::Other`
 - **Activity window & latched interruption**:
