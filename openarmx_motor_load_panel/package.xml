@@ -13,7 +13,9 @@
   <depend>rclcpp</depend>
   <depend>rviz_common</depend>
   <depend>sensor_msgs</depend>
-  <depend>std_msgs</depend><depend>openarmx_interfaces</depend>
+  <depend>std_msgs</depend>
+  <depend>openarmx_interfaces</depend>
+  <depend>controller_manager_msgs</depend>
 
   <test_depend>ament_cmake_gtest</test_depend>
 

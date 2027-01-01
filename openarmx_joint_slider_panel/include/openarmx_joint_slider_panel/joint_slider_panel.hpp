@@ -108,7 +108,8 @@ class JointSliderPanel : public rviz_common::Panel {
   void stopCommandWorker();
   void commandWorkerLoop();
   bool stepTowardsTarget(TargetState &current, const TargetState &target, double arm_step_rad,
-                         double gripper_step_m) const;
+                         double gripper_step_m, bool step_left, bool step_right,
+                         bool &left_moved_out, bool &right_moved_out) const;
   bool setupPreviewModel(const std::string &urdf_xml);
   void collectPreviewTransforms(const KDL::SegmentMap::const_iterator &segment_it,
                                 const std::map<std::string, double> &joint_positions,
@@ -117,14 +118,19 @@ class JointSliderPanel : public rviz_common::Panel {
                                 std::vector<geometry_msgs::msg::TransformStamped> &out) const;
 
   void jointStateCallback(const sensor_msgs::msg::JointState::SharedPtr msg);
+  void safetyAlertCallback(size_t arm, const std_msgs::msg::String::SharedPtr msg);
+  bool hasArmJointStates(size_t arm) const;
   bool hasAllTargetJointStates() const;
   TargetState targetStateFromLatestJointStates() const;
+  bool applyArmJointStateToSliders(size_t arm);
   bool applyJointStateToSliders();
+  bool armTargetsApproxEqual(const TargetState &lhs, const TargetState &rhs, size_t arm) const;
   bool targetStatesApproxEqual(const TargetState &lhs, const TargetState &rhs) const;
+  bool anyHardwarePaused() const;
 
   TargetState collectTargetStateFromSliders() const;
 
-  bool sendWithForwardControllers(const TargetState &target);
+  bool sendWithForwardControllers(const TargetState &target, bool send_left, bool send_right);
 
   std::vector<double> buildForwardCommand(const std::vector<double> &arm_joints,
                                           double gripper) const;
@@ -189,6 +195,10 @@ class JointSliderPanel : public rviz_common::Panel {
 
   rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr joint_state_sub_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr robot_description_sub_;
+  std::array<rclcpp::Subscription<std_msgs::msg::String>::SharedPtr, 2> safety_alert_subs_;
+  std::array<bool, 2> hw_paused_{{false, false}};
+  std::array<bool, 2> resync_after_pause_{{false, false}};
+  std::array<bool, 2> arm_state_initialized_{{false, false}};
   std::map<std::string, double> latest_joint_state_map_;
   bool has_joint_state_{false};
   bool auto_sync_done_{false};

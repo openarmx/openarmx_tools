@@ -807,6 +807,21 @@ void JointSliderPanel::onInitialize() {
         guard->applyRobotDescriptionXml(msg->data, "/robot_description(topic)");
       });
 
+  const std::array<std::string, 2> safety_topics = {
+      "openarmx_left_hardware_params/safety_alert",
+      "openarmx_right_hardware_params/safety_alert",
+  };
+  for (size_t arm = 0; arm < 2; ++arm) {
+    safety_alert_subs_[arm] = node_->create_subscription<std_msgs::msg::String>(
+        safety_topics[arm], description_qos,
+        [guard, arm](const std_msgs::msg::String::SharedPtr msg) {
+          if (!guard || !msg) {
+            return;
+          }
+          guard->safetyAlertCallback(arm, msg);
+        });
+  }
+
   executor_ = std::make_shared<rclcpp::executors::SingleThreadedExecutor>();
   executor_->add_node(node_);
 
@@ -847,132 +862,262 @@ void JointSliderPanel::onInitialize() {
   updateStatusText();
 }
 
-void JointSliderPanel::jointStateCallback(const sensor_msgs::msg::JointState::SharedPtr msg) {
-  latest_joint_state_map_.clear();
-  const size_t n = std::min(msg->name.size(), msg->position.size());
-  for (size_t i = 0; i < n; ++i) {
-    latest_joint_state_map_[msg->name[i]] = msg->position[i];
+bool JointSliderPanel::anyHardwarePaused() const {
+  return hw_paused_[0] || hw_paused_[1];
+}
+
+void JointSliderPanel::safetyAlertCallback(size_t arm, const std_msgs::msg::String::SharedPtr msg) {
+  if (arm >= 2 || !msg) {
+    return;
   }
-  has_joint_state_ = (n > 0);
+  const std::string &data = msg->data;
+  const bool paused =
+      data.rfind("MOTION_PAUSED", 0) == 0 ||
+      data.rfind("FAULT_LATCHED", 0) == 0 ||
+      data.rfind("MOTOR_HEALTH_FAULT", 0) == 0 ||
+      data.find("rearm=IN_PROGRESS") != std::string::npos;
+  const bool ok = !paused && (data.rfind("OK", 0) == 0);
 
-  if (hasAllTargetJointStates()) {
-    const TargetState current_state = targetStateFromLatestJointStates();
-    bool should_track_live_state = false;
-
+  if (paused) {
+    const bool has_live = hasArmJointStates(arm);
+    const TargetState live = has_live ? targetStateFromLatestJointStates() : TargetState{};
     {
       std::lock_guard<std::mutex> lock(command_mutex_);
-      if (!command_state_initialized_) {
-        command_target_ = current_state;
-        desired_target_ = current_state;
-        command_state_initialized_ = true;
-        should_track_live_state = true;
-      } else if (!slider_interacting_ && targetStatesApproxEqual(desired_target_, command_target_)) {
-        command_target_ = current_state;
-        desired_target_ = current_state;
-        should_track_live_state = true;
+      hw_paused_[arm] = true;
+      resync_after_pause_[arm] = true;
+      // Immediately cancel any in-flight interpolation on this arm.
+      if (has_live) {
+        if (arm == 0) {
+          command_target_.left_arm = live.left_arm;
+          desired_target_.left_arm = live.left_arm;
+          command_target_.left_gripper = live.left_gripper;
+          desired_target_.left_gripper = live.left_gripper;
+        } else {
+          command_target_.right_arm = live.right_arm;
+          desired_target_.right_arm = live.right_arm;
+          command_target_.right_gripper = live.right_gripper;
+          desired_target_.right_gripper = live.right_gripper;
+        }
+      } else {
+        if (arm == 0) {
+          desired_target_.left_arm = command_target_.left_arm;
+          desired_target_.left_gripper = command_target_.left_gripper;
+        } else {
+          desired_target_.right_arm = command_target_.right_arm;
+          desired_target_.right_gripper = command_target_.right_gripper;
+        }
       }
     }
-
-    if (should_track_live_state) {
-      applyJointStateToSliders();
+    if (has_live) {
+      applyArmJointStateToSliders(arm);
     }
-
     command_cv_.notify_all();
+    updateStatusText();
+    return;
+  }
 
-    if (!auto_sync_done_) {
-      auto_sync_done_ = true;
-      setStatus(trUi("已启用 /joint_states 实时同步显示", "Synced with live /joint_states"), "#E3F2FD");
+  if (ok) {
+    bool was_paused = false;
+    const bool has_live = hasArmJointStates(arm);
+    const TargetState live = has_live ? targetStateFromLatestJointStates() : TargetState{};
+    {
+      std::lock_guard<std::mutex> lock(command_mutex_);
+      was_paused = hw_paused_[arm];
+      hw_paused_[arm] = false;
+      if (was_paused || resync_after_pause_[arm]) {
+        if (has_live) {
+          if (arm == 0) {
+            command_target_.left_arm = live.left_arm;
+            desired_target_.left_arm = live.left_arm;
+            command_target_.left_gripper = live.left_gripper;
+            desired_target_.left_gripper = live.left_gripper;
+          } else {
+            command_target_.right_arm = live.right_arm;
+            desired_target_.right_arm = live.right_arm;
+            command_target_.right_gripper = live.right_gripper;
+            desired_target_.right_gripper = live.right_gripper;
+          }
+          arm_state_initialized_[arm] = true;
+          command_state_initialized_ = arm_state_initialized_[0] || arm_state_initialized_[1];
+          resync_after_pause_[arm] = false;
+        } else {
+          resync_after_pause_[arm] = true;
+        }
+      }
     }
-    scheduleLivePreview();
+    if ((was_paused || has_live) && has_live) {
+      applyArmJointStateToSliders(arm);
+    }
+    command_cv_.notify_all();
+    if (was_paused) {
+      updateStatusText();
+    }
   }
 }
 
-bool JointSliderPanel::hasAllTargetJointStates() const {
-  auto has_name = [this](const std::string &name) {
-    return latest_joint_state_map_.find(name) != latest_joint_state_map_.end();
-  };
+void JointSliderPanel::jointStateCallback(const sensor_msgs::msg::JointState::SharedPtr msg) {
+  // Merge incoming joint states so split-frame or single-arm /joint_states never clobber the peer arm.
+  const size_t n = std::min(msg->name.size(), msg->position.size());
+  for (size_t i = 0; i < n; ++i) {
+    if (std::isfinite(msg->position[i])) {
+      latest_joint_state_map_[msg->name[i]] = msg->position[i];
+    }
+  }
+  has_joint_state_ = !latest_joint_state_map_.empty();
 
-  for (const auto &j : left_arm_joint_names_) {
-    if (!has_name(j)) {
-      return false;
+  const std::array<bool, 2> arm_ready = {hasArmJointStates(0), hasArmJointStates(1)};
+  if (!arm_ready[0] && !arm_ready[1]) {
+    return;
+  }
+
+  const TargetState current_state = targetStateFromLatestJointStates();
+  std::array<bool, 2> should_sync_sliders = {false, false};
+  {
+    std::lock_guard<std::mutex> lock(command_mutex_);
+    for (size_t arm = 0; arm < 2; ++arm) {
+      if (!arm_ready[arm]) continue;
+      const bool needs_init = !arm_state_initialized_[arm];
+      const bool force_resync = hw_paused_[arm] || resync_after_pause_[arm];
+      const bool idle_track =
+          !slider_interacting_ && armTargetsApproxEqual(desired_target_, command_target_, arm);
+      if (needs_init || force_resync || idle_track) {
+        if (arm == 0) {
+          command_target_.left_arm = current_state.left_arm;
+          desired_target_.left_arm = current_state.left_arm;
+          command_target_.left_gripper = current_state.left_gripper;
+          desired_target_.left_gripper = current_state.left_gripper;
+        } else {
+          command_target_.right_arm = current_state.right_arm;
+          desired_target_.right_arm = current_state.right_arm;
+          command_target_.right_gripper = current_state.right_gripper;
+          desired_target_.right_gripper = current_state.right_gripper;
+        }
+        arm_state_initialized_[arm] = true;
+        if (!hw_paused_[arm]) {
+          resync_after_pause_[arm] = false;
+        }
+        should_sync_sliders[arm] = true;
+      }
+    }
+    command_state_initialized_ = arm_state_initialized_[0] || arm_state_initialized_[1];
+  }
+
+  for (size_t arm = 0; arm < 2; ++arm) {
+    if (should_sync_sliders[arm]) {
+      applyArmJointStateToSliders(arm);
     }
   }
-  for (const auto &j : right_arm_joint_names_) {
-    if (!has_name(j)) {
+
+  command_cv_.notify_all();
+
+  if (!auto_sync_done_) {
+    auto_sync_done_ = true;
+    setStatus(trUi("已启用 /joint_states 实时同步显示", "Synced with live /joint_states"), "#E3F2FD");
+  }
+  scheduleLivePreview();
+}
+
+bool JointSliderPanel::hasArmJointStates(size_t arm) const {
+  const auto &names = (arm == 0) ? left_arm_joint_names_ : right_arm_joint_names_;
+  for (const auto &j : names) {
+    if (latest_joint_state_map_.find(j) == latest_joint_state_map_.end()) {
       return false;
     }
-  }
-  if (shouldUseGripperMode()) {
-    return has_name(left_gripper_joint_name_) && has_name(right_gripper_joint_name_);
   }
   return true;
 }
 
-JointSliderPanel::TargetState JointSliderPanel::targetStateFromLatestJointStates() const {
-  TargetState target;
-  target.left_arm.reserve(left_arm_joint_names_.size());
-  target.right_arm.reserve(right_arm_joint_names_.size());
+bool JointSliderPanel::hasAllTargetJointStates() const {
+  return hasArmJointStates(0) && hasArmJointStates(1);
+}
 
-  for (const auto &name : left_arm_joint_names_) {
-    target.left_arm.push_back(latest_joint_state_map_.at(name));
+JointSliderPanel::TargetState JointSliderPanel::targetStateFromLatestJointStates() const {
+  TargetState target = collectTargetStateFromSliders();
+
+  if (hasArmJointStates(0)) {
+    for (size_t i = 0; i < left_arm_joint_names_.size(); ++i) {
+      target.left_arm[i] = latest_joint_state_map_.at(left_arm_joint_names_[i]);
+    }
   }
-  for (const auto &name : right_arm_joint_names_) {
-    target.right_arm.push_back(latest_joint_state_map_.at(name));
+  if (hasArmJointStates(1)) {
+    for (size_t i = 0; i < right_arm_joint_names_.size(); ++i) {
+      target.right_arm[i] = latest_joint_state_map_.at(right_arm_joint_names_[i]);
+    }
   }
 
   if (shouldUseGripperMode()) {
-    target.left_gripper = latest_joint_state_map_.at(left_gripper_joint_name_);
-    target.right_gripper = latest_joint_state_map_.at(right_gripper_joint_name_);
-  } else {
-    target.left_gripper = left_gripper_slider_.slider
-                              ? static_cast<double>(left_gripper_slider_.slider->value()) / 1000.0
-                              : 0.0;
-    target.right_gripper = right_gripper_slider_.slider
-                               ? static_cast<double>(right_gripper_slider_.slider->value()) / 1000.0
-                               : 0.0;
+    auto it_l = latest_joint_state_map_.find(left_gripper_joint_name_);
+    if (it_l != latest_joint_state_map_.end()) {
+      target.left_gripper = it_l->second;
+    }
+    auto it_r = latest_joint_state_map_.find(right_gripper_joint_name_);
+    if (it_r != latest_joint_state_map_.end()) {
+      target.right_gripper = it_r->second;
+    }
   }
   return target;
 }
 
-bool JointSliderPanel::applyJointStateToSliders() {
-  if (!has_joint_state_ || !hasAllTargetJointStates()) {
+bool JointSliderPanel::applyArmJointStateToSliders(size_t arm) {
+  if (!has_joint_state_ || !hasArmJointStates(arm)) {
     return false;
   }
 
   suppress_slider_events_ = true;
-
-  for (size_t i = 0; i < left_arm_sliders_.size(); ++i) {
-    const double rad = latest_joint_state_map_.at(left_arm_joint_names_[i]);
-    const int raw = static_cast<int>(std::lround(rad * kArmSliderScale));
-    left_arm_sliders_[i].slider->setValue(std::clamp(
-        raw, left_arm_sliders_[i].slider->minimum(), left_arm_sliders_[i].slider->maximum()));
+  if (arm == 0) {
+    for (size_t i = 0; i < left_arm_sliders_.size(); ++i) {
+      const double rad = latest_joint_state_map_.at(left_arm_joint_names_[i]);
+      const int raw = static_cast<int>(std::lround(rad * kArmSliderScale));
+      left_arm_sliders_[i].slider->setValue(std::clamp(
+          raw, left_arm_sliders_[i].slider->minimum(), left_arm_sliders_[i].slider->maximum()));
+    }
+    if (shouldUseGripperMode()) {
+      auto it = latest_joint_state_map_.find(left_gripper_joint_name_);
+      if (it != latest_joint_state_map_.end()) {
+        const int left_mm = static_cast<int>(std::lround(it->second * 1000.0));
+        left_gripper_slider_.slider->setValue(std::clamp(
+            left_mm, left_gripper_slider_.slider->minimum(), left_gripper_slider_.slider->maximum()));
+      }
+    }
+  } else {
+    for (size_t i = 0; i < right_arm_sliders_.size(); ++i) {
+      const double rad = latest_joint_state_map_.at(right_arm_joint_names_[i]);
+      const int raw = static_cast<int>(std::lround(rad * kArmSliderScale));
+      right_arm_sliders_[i].slider->setValue(std::clamp(
+          raw, right_arm_sliders_[i].slider->minimum(), right_arm_sliders_[i].slider->maximum()));
+    }
+    if (shouldUseGripperMode()) {
+      auto it = latest_joint_state_map_.find(right_gripper_joint_name_);
+      if (it != latest_joint_state_map_.end()) {
+        const int right_mm = static_cast<int>(std::lround(it->second * 1000.0));
+        right_gripper_slider_.slider->setValue(std::clamp(
+            right_mm, right_gripper_slider_.slider->minimum(), right_gripper_slider_.slider->maximum()));
+      }
+    }
   }
-
-  for (size_t i = 0; i < right_arm_sliders_.size(); ++i) {
-    const double rad = latest_joint_state_map_.at(right_arm_joint_names_[i]);
-    const int raw = static_cast<int>(std::lround(rad * kArmSliderScale));
-    right_arm_sliders_[i].slider->setValue(std::clamp(
-        raw, right_arm_sliders_[i].slider->minimum(), right_arm_sliders_[i].slider->maximum()));
-  }
-
-  if (shouldUseGripperMode()) {
-    const int left_mm = static_cast<int>(std::lround(latest_joint_state_map_.at(left_gripper_joint_name_) * 1000.0));
-    const int right_mm = static_cast<int>(std::lround(latest_joint_state_map_.at(right_gripper_joint_name_) * 1000.0));
-
-    left_gripper_slider_.slider->setValue(std::clamp(
-        left_mm, left_gripper_slider_.slider->minimum(), left_gripper_slider_.slider->maximum()));
-    right_gripper_slider_.slider->setValue(std::clamp(
-        right_mm, right_gripper_slider_.slider->minimum(), right_gripper_slider_.slider->maximum()));
-  }
-
   suppress_slider_events_ = false;
   return true;
+}
+
+bool JointSliderPanel::applyJointStateToSliders() {
+  const bool l = applyArmJointStateToSliders(0);
+  const bool r = applyArmJointStateToSliders(1);
+  return l || r;
 }
 
 void JointSliderPanel::onHandsUpClicked() {
   if (!node_) {
     setStatus(trUi("面板尚未初始化", "Panel not initialized"), "#FFCDD2");
     return;
+  }
+  {
+    std::lock_guard<std::mutex> lock(command_mutex_);
+    if (anyHardwarePaused()) {
+      setStatus(trUi("硬件故障暂停锁存中，已禁止发送 Hands Up 指令；请先人工恢复控制",
+                     "Hardware fault paused; Hands Up blocked until manual rearm"),
+                "#FFCDD2");
+      return;
+    }
   }
 
   suppress_slider_events_ = true;
@@ -1049,6 +1194,15 @@ void JointSliderPanel::onHomeClicked() {
   if (!node_) {
     setStatus(trUi("面板尚未初始化", "Panel not initialized"), "#FFCDD2");
     return;
+  }
+  {
+    std::lock_guard<std::mutex> lock(command_mutex_);
+    if (anyHardwarePaused()) {
+      setStatus(trUi("硬件故障暂停锁存中，已禁止发送 Home 指令；请先人工恢复控制",
+                     "Hardware fault paused; Home blocked until manual rearm"),
+                "#FFCDD2");
+      return;
+    }
   }
 
   setHomeSliders();
@@ -1285,7 +1439,15 @@ void JointSliderPanel::updateDesiredTargetFromSliders() {
   const TargetState target = collectTargetStateFromSliders();
   {
     std::lock_guard<std::mutex> lock(command_mutex_);
-    desired_target_ = target;
+    // Only update desired target on non-paused arms; paused arms stay locked at current command_target_.
+    if (!hw_paused_[0] && !resync_after_pause_[0]) {
+      desired_target_.left_arm = target.left_arm;
+      desired_target_.left_gripper = target.left_gripper;
+    }
+    if (!hw_paused_[1] && !resync_after_pause_[1]) {
+      desired_target_.right_arm = target.right_arm;
+      desired_target_.right_gripper = target.right_gripper;
+    }
   }
   command_cv_.notify_all();
   scheduleLivePreview();
@@ -1298,6 +1460,7 @@ void JointSliderPanel::startCommandWorker() {
   }
   command_worker_running_ = true;
   command_state_initialized_ = false;
+  arm_state_initialized_ = {false, false};
   command_worker_ = std::thread(&JointSliderPanel::commandWorkerLoop, this);
 }
 
@@ -1316,7 +1479,9 @@ void JointSliderPanel::stopCommandWorker() {
 }
 
 bool JointSliderPanel::stepTowardsTarget(TargetState &current, const TargetState &target,
-                                         double arm_step_rad, double gripper_step_m) const {
+                                         double arm_step_rad, double gripper_step_m,
+                                         bool step_left, bool step_right,
+                                         bool &left_moved_out, bool &right_moved_out) const {
   auto step_scalar = [](double &value, double target_value, double step) {
     const double delta = target_value - value;
     if (std::abs(delta) <= step) {
@@ -1327,39 +1492,52 @@ bool JointSliderPanel::stepTowardsTarget(TargetState &current, const TargetState
     return true;
   };
 
-  bool moved = false;
-  for (size_t i = 0; i < current.left_arm.size() && i < target.left_arm.size(); ++i) {
-    moved = step_scalar(current.left_arm[i], target.left_arm[i], arm_step_rad) || moved;
+  left_moved_out = false;
+  right_moved_out = false;
+  if (step_left) {
+    for (size_t i = 0; i < current.left_arm.size() && i < target.left_arm.size(); ++i) {
+      left_moved_out = step_scalar(current.left_arm[i], target.left_arm[i], arm_step_rad) || left_moved_out;
+    }
+    if (shouldUseGripperMode()) {
+      left_moved_out = step_scalar(current.left_gripper, target.left_gripper, gripper_step_m) || left_moved_out;
+    }
   }
-  for (size_t i = 0; i < current.right_arm.size() && i < target.right_arm.size(); ++i) {
-    moved = step_scalar(current.right_arm[i], target.right_arm[i], arm_step_rad) || moved;
+  if (step_right) {
+    for (size_t i = 0; i < current.right_arm.size() && i < target.right_arm.size(); ++i) {
+      right_moved_out = step_scalar(current.right_arm[i], target.right_arm[i], arm_step_rad) || right_moved_out;
+    }
+    if (shouldUseGripperMode()) {
+      right_moved_out = step_scalar(current.right_gripper, target.right_gripper, gripper_step_m) || right_moved_out;
+    }
   }
-  moved = step_scalar(current.left_gripper, target.left_gripper, gripper_step_m) || moved;
-  moved = step_scalar(current.right_gripper, target.right_gripper, gripper_step_m) || moved;
-  return moved;
+  return left_moved_out || right_moved_out;
+}
+
+bool JointSliderPanel::armTargetsApproxEqual(const TargetState &lhs, const TargetState &rhs, size_t arm) const {
+  constexpr double kArmEpsilon = 1e-6;
+  constexpr double kGripperEpsilon = 1e-6;
+  const auto &la = (arm == 0) ? lhs.left_arm : lhs.right_arm;
+  const auto &ra = (arm == 0) ? rhs.left_arm : rhs.right_arm;
+  if (la.size() != ra.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < la.size(); ++i) {
+    if (std::abs(la[i] - ra[i]) > kArmEpsilon) {
+      return false;
+    }
+  }
+  if (shouldUseGripperMode()) {
+    const double lg = (arm == 0) ? lhs.left_gripper : lhs.right_gripper;
+    const double rg = (arm == 0) ? rhs.left_gripper : rhs.right_gripper;
+    if (std::abs(lg - rg) > kGripperEpsilon) {
+      return false;
+    }
+  }
+  return true;
 }
 
 bool JointSliderPanel::targetStatesApproxEqual(const TargetState &lhs, const TargetState &rhs) const {
-  constexpr double kArmEpsilon = 1e-6;
-  constexpr double kGripperEpsilon = 1e-6;
-
-  if (lhs.left_arm.size() != rhs.left_arm.size() || lhs.right_arm.size() != rhs.right_arm.size()) {
-    return false;
-  }
-
-  for (size_t i = 0; i < lhs.left_arm.size(); ++i) {
-    if (std::abs(lhs.left_arm[i] - rhs.left_arm[i]) > kArmEpsilon) {
-      return false;
-    }
-  }
-  for (size_t i = 0; i < lhs.right_arm.size(); ++i) {
-    if (std::abs(lhs.right_arm[i] - rhs.right_arm[i]) > kArmEpsilon) {
-      return false;
-    }
-  }
-
-  return std::abs(lhs.left_gripper - rhs.left_gripper) <= kGripperEpsilon &&
-         std::abs(lhs.right_gripper - rhs.right_gripper) <= kGripperEpsilon;
+  return armTargetsApproxEqual(lhs, rhs, 0) && armTargetsApproxEqual(lhs, rhs, 1);
 }
 
 void JointSliderPanel::commandWorkerLoop() {
@@ -1371,7 +1549,8 @@ void JointSliderPanel::commandWorkerLoop() {
     TargetState command;
     double arm_step = 0.02;
     double gripper_step = 0.001;
-    bool initialized = false;
+    bool step_left = false;
+    bool step_right = false;
     bool running = false;
 
     {
@@ -1386,18 +1565,37 @@ void JointSliderPanel::commandWorkerLoop() {
       command = command_target_;
       arm_step = jointStepRad();
       gripper_step = gripperStepMeters();
-      initialized = command_state_initialized_;
+      step_left = arm_state_initialized_[0] && !hw_paused_[0] && !resync_after_pause_[0];
+      step_right = arm_state_initialized_[1] && !hw_paused_[1] && !resync_after_pause_[1];
     }
 
-    bool moved = false;
-    if (initialized) {
-      moved = stepTowardsTarget(command, desired, arm_step, gripper_step);
+    bool left_moved = false;
+    bool right_moved = false;
+    if (step_left || step_right) {
+      stepTowardsTarget(command, desired, arm_step, gripper_step, step_left, step_right,
+                        left_moved, right_moved);
     }
 
-    if (moved) {
-      sendWithForwardControllers(command);
-      std::lock_guard<std::mutex> lock(command_mutex_);
-      command_target_ = command;
+    if (left_moved || right_moved) {
+      bool send_left = left_moved;
+      bool send_right = right_moved;
+      {
+        std::lock_guard<std::mutex> lock(command_mutex_);
+        // Re-check pause state before publishing so pause cancels interpolation immediately.
+        if (hw_paused_[0] || resync_after_pause_[0]) send_left = false;
+        if (hw_paused_[1] || resync_after_pause_[1]) send_right = false;
+        if (send_left) {
+          command_target_.left_arm = command.left_arm;
+          command_target_.left_gripper = command.left_gripper;
+        }
+        if (send_right) {
+          command_target_.right_arm = command.right_arm;
+          command_target_.right_gripper = command.right_gripper;
+        }
+      }
+      if (send_left || send_right) {
+        sendWithForwardControllers(command, send_left, send_right);
+      }
     }
 
     next_tick = clock::now() + 20ms;
@@ -1413,20 +1611,22 @@ std::vector<double> JointSliderPanel::buildForwardCommand(const std::vector<doub
   return cmd;
 }
 
-bool JointSliderPanel::sendWithForwardControllers(const TargetState &target) {
-  if (!left_forward_pub_ || !right_forward_pub_) {
-    return false;
+bool JointSliderPanel::sendWithForwardControllers(const TargetState &target,
+                                                  bool send_left, bool send_right) {
+  bool published = false;
+  if (send_left && left_forward_pub_ && target.left_arm.size() == 7) {
+    std_msgs::msg::Float64MultiArray left_msg;
+    left_msg.data = buildForwardCommand(target.left_arm, target.left_gripper);
+    left_forward_pub_->publish(left_msg);
+    published = true;
   }
-
-  std_msgs::msg::Float64MultiArray left_msg;
-  std_msgs::msg::Float64MultiArray right_msg;
-  left_msg.data = buildForwardCommand(target.left_arm, target.left_gripper);
-  right_msg.data = buildForwardCommand(target.right_arm, target.right_gripper);
-
-  left_forward_pub_->publish(left_msg);
-  right_forward_pub_->publish(right_msg);
-
-  return true;
+  if (send_right && right_forward_pub_ && target.right_arm.size() == 7) {
+    std_msgs::msg::Float64MultiArray right_msg;
+    right_msg.data = buildForwardCommand(target.right_arm, target.right_gripper);
+    right_forward_pub_->publish(right_msg);
+    published = true;
+  }
+  return published;
 }
 
 void JointSliderPanel::setStatus(const QString &text, const QString &color_hex) {
@@ -1446,6 +1646,16 @@ void JointSliderPanel::setStatus(const QString &text, const QString &color_hex) 
 void JointSliderPanel::updateStatusText() {
   if (!node_) {
     return;
+  }
+  {
+    std::lock_guard<std::mutex> lock(command_mutex_);
+    if (anyHardwarePaused()) {
+      setStatus(
+          trUi("硬件故障暂停锁存中：已停止滑块插值并禁止发送控制指令；人工恢复控制后自动按实测位重同步",
+               "Hardware fault paused: interpolation stopped & commands blocked; will resync to measured state after manual rearm"),
+          "#FFCDD2");
+      return;
+    }
   }
 
   const QString joint_state_str = has_joint_state_

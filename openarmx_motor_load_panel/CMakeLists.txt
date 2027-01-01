@@ -13,6 +13,7 @@ find_package(rviz_common REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
 find_package(openarmx_interfaces REQUIRED)
+find_package(controller_manager_msgs REQUIRED)
 
 set(CMAKE_AUTOMOC ON)
 set(CMAKE_INCLUDE_CURRENT_DIR ON)
@@ -27,7 +28,7 @@ target_include_directories(${PROJECT_NAME} PUBLIC
   $<INSTALL_INTERFACE:include>
 )
 target_link_libraries(${PROJECT_NAME} Qt5::Core Qt5::Widgets)
-ament_target_dependencies(${PROJECT_NAME} openarmx_interfaces 
+ament_target_dependencies(${PROJECT_NAME} openarmx_interfaces controller_manager_msgs
   pluginlib rclcpp rviz_common sensor_msgs std_msgs
 )
 
@@ -50,5 +51,5 @@ install(FILES resource/${PROJECT_NAME} DESTINATION share/${PROJECT_NAME}/resourc
 
 ament_export_include_directories(include)
 ament_export_libraries(${PROJECT_NAME})
-ament_export_dependencies(pluginlib rclcpp rviz_common sensor_msgs std_msgs openarmx_interfaces)
+ament_export_dependencies(pluginlib rclcpp rviz_common sensor_msgs std_msgs openarmx_interfaces controller_manager_msgs)
 ament_package()

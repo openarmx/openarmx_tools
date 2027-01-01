@@ -464,6 +464,12 @@ void MotorLoadPanel::setupUi()
       summary->setObjectName(left ? "healthSummaryL" : "healthSummaryR");
       health_summary_labels_[left ? 0 : 1]=summary;
       layout->addWidget(summary,static_cast<int>(kMotorCount+3),0,1,6);
+      auto * ctrl_status = new QLabel(group);
+      ctrl_status->setWordWrap(true);
+      ctrl_status->setObjectName(left ? "controllerStatusL" : "controllerStatusR");
+      ctrl_status->setStyleSheet(QStringLiteral("color: #4b5563;"));
+      controller_status_labels_[left ? 0 : 1] = ctrl_status;
+      layout->addWidget(ctrl_status, static_cast<int>(kMotorCount + 4), 0, 1, 7);
       return group;
     };
 
@@ -810,6 +816,8 @@ void MotorLoadPanel::subscribe()
     gripper_prefixes[0] + "recover_motor");
   gripper_recover_clients_[1] = node_->create_client<openarmx_interfaces::srv::RecoverMotor>(
     gripper_prefixes[1] + "recover_motor");
+  list_controllers_client_ = node_->create_client<controller_manager_msgs::srv::ListControllers>(
+    "controller_manager/list_controllers");
   left_safety_subscription_ = node_->create_subscription<std_msgs::msg::String>(
     left_safety_topic_, rclcpp::QoS(1).reliable().transient_local(),
     [this](std_msgs::msg::String::SharedPtr message) {
@@ -857,6 +865,11 @@ void MotorLoadPanel::subscribe()
   last_safety_raw_.fill({});
   last_pause_text_.fill({});
   pause_first_cause_.fill({});
+  pause_group_id_.fill({});
+  pause_fault_epoch_.fill(0);
+  pause_hw_rearming_.fill(false);
+  pause_group_ready_.fill(false);
+  pause_restore_target_.fill({});
   pause_fault_joint_.fill(-1);
   pause_has_inhibited_field_.fill(false);
   pause_inhibited_[0].fill(false);
@@ -864,6 +877,12 @@ void MotorLoadPanel::subscribe()
   pause_transport_failed_.fill(false);
   recovered_in_pause_.fill(false);
   rearm_pending_.fill(false);
+  list_controllers_in_flight_ = false;
+  last_controller_poll_ = {};
+  last_controller_response_ = {};
+  active_arm_controllers_[0].clear();
+  active_arm_controllers_[1].clear();
+  updateControllerStatusLabels();
   for (auto *label : pause_labels_) label->setVisible(false);
   last_joint_state_ = {};
   last_telemetry_.fill({});
@@ -888,12 +907,34 @@ void MotorLoadPanel::safetyAlertCallback(
   static const QRegularExpression kFirstRe(
     QStringLiteral("first=(left_|right_):J(\\d+):0x([0-9A-Fa-f]+)"));
   static const QRegularExpression kInhibitedRe(QStringLiteral("inhibited=([^\\s]+)"));
+  static const QRegularExpression kGroupRe(QStringLiteral("group=([^\\s]+)"));
+  static const QRegularExpression kFaultEpochRe(QStringLiteral("fault_epoch=(\\d+)"));
+  static const QRegularExpression kRearmStateRe(QStringLiteral("rearm=([A-Z_]+)"));
+  static const QRegularExpression kGroupReadyRe(QStringLiteral("group_ready=([01])"));
+  static const QRegularExpression kRestoreTargetRe(QStringLiteral("restore_target=([^\\s]+)"));
   static const QRegularExpression kJointRe(QStringLiteral("J(\\d+)"));
   static const QRegularExpression kTxRe(
     QStringLiteral("tx_arm=(left_|right_) tx_joint=J(\\d+) errno=(\\d+) phase=([A-Z_]+)"));
   static const QRegularExpression kNonZeroFaultRe(
     QStringLiteral("J[0-9]+:0x0*[1-9A-Fa-f][0-9A-Fa-f]*"));
   static const QRegularExpression expression(QStringLiteral("J(\\d+):0x([0-9A-Fa-f]+)"));
+
+  const auto group_match = kGroupRe.match(raw);
+  if (group_match.hasMatch()) {
+    pause_group_id_[arm] = group_match.captured(1);
+  }
+  const auto fe_match = kFaultEpochRe.match(raw);
+  if (fe_match.hasMatch()) {
+    pause_fault_epoch_[arm] = fe_match.captured(1).toULongLong();
+  }
+  const auto rearm_match = kRearmStateRe.match(raw);
+  pause_hw_rearming_[arm] = rearm_match.hasMatch() &&
+    (rearm_match.captured(1) == QStringLiteral("IN_PROGRESS"));
+  const auto gready_match = kGroupReadyRe.match(raw);
+  pause_group_ready_[arm] = gready_match.hasMatch() &&
+    (gready_match.captured(1) == QStringLiteral("1"));
+  const auto rtarget_match = kRestoreTargetRe.match(raw);
+  pause_restore_target_[arm] = rtarget_match.hasMatch() ? rtarget_match.captured(1) : QString();
 
   if (raw.startsWith(QStringLiteral("MOTION_PAUSED"))) {
     QString cause=raw;
@@ -952,14 +993,34 @@ void MotorLoadPanel::safetyAlertCallback(
           .arg(tx.captured(2)).arg(tx.captured(3)).arg(tx.captured(4));
       }
     }
+    QString action_hint;
+    if (transport) {
+      action_hint = trUi("需检查 CAN 通道并重启控制栈", "check CAN interface and restart control stack");
+    } else if (pause_hw_rearming_[arm]) {
+      action_hint = trUi("正在执行人工重新布防与接口核验…", "manual rearm & interface verification in progress…");
+    } else if (pause_group_ready_[arm]) {
+      action_hint = trUi("全部已配置电机反馈就绪，可点击下方按钮人工重新布防（不自动续跑）",
+                         "all configured motors healthy; click Rearm below to resume (no auto-resume)");
+    } else {
+      action_hint = trUi("先用各行“重启”清单电机故障，待全部运行后点击下方按钮人工重新布防",
+                         "reset faulted motor(s) per row first, then click Rearm below (no auto-resume)");
+    }
+    const QString target_info = (!pause_restore_target_[arm].isEmpty() &&
+                                 pause_restore_target_[arm] != QStringLiteral("none"))
+      ? trUi("；待恢复=%1", "; target=%1").arg(pause_restore_target_[arm])
+      : QString();
     last_pause_text_[arm] = trUi(
-      "%1：故障锁存暂停；%2。%3；处理故障后重新启动，不自动续跑。",
-      "%1: Fault latched pause; %2. %3; resolve fault and rearm manually (no auto-resume).")
-      .arg(left ? trUi("左臂", "Left") : trUi("右臂", "Right")).arg(cause).arg(holding);
+      "%1：故障锁存暂停（#%2）；%3。%4；%5%6。",
+      "%1: Fault latched pause (#%2); %3. %4; %5%6.")
+      .arg(left ? trUi("左臂", "Left") : trUi("右臂", "Right"))
+      .arg(static_cast<qulonglong>(pause_fault_epoch_[arm]))
+      .arg(cause, holding, action_hint, target_info);
     setTextIfChanged(pause_labels_[arm], last_pause_text_[arm]);
     setStyleSheetIfChanged(
       pause_labels_[arm],
-      QStringLiteral("color:#991b1b;background:#fee2e2;font-weight:bold;padding:6px;"));
+      pause_hw_rearming_[arm]
+        ? QStringLiteral("color:#1d4ed8;background:#dbeafe;font-weight:bold;padding:6px;")
+        : QStringLiteral("color:#991b1b;background:#fee2e2;font-weight:bold;padding:6px;"));
     pause_labels_[arm]->setVisible(true);
     updateMotorHealth();
   } else if (raw.startsWith(QStringLiteral("OK")) || raw.startsWith(QStringLiteral("MOTION_REARMED"))) {
@@ -970,12 +1031,16 @@ void MotorLoadPanel::safetyAlertCallback(
     pause_has_inhibited_field_[arm] = false;
     pause_inhibited_[arm].fill(false);
     pause_transport_failed_[arm] = false;
+    pause_hw_rearming_[arm] = false;
+    pause_restore_target_[arm].clear();
     for (std::size_t j = 0; j < kMotorCount; ++j) {
       recovered_in_pause_[arm * kMotorCount + j] = false;
     }
     pause_labels_[arm]->setVisible(false);
-    rearm_pending_[0] = false;
-    rearm_pending_[1] = false;
+    rearm_pending_[arm] = false;
+    if (!rearm_pending_[0] && !rearm_pending_[1]) {
+      queryControllerOccupancy();
+    }
     updateMotorHealth();
   }
   if (raw.startsWith(QStringLiteral("OK")) && !kNonZeroFaultRe.match(raw).hasMatch()) {
@@ -1418,12 +1483,18 @@ void MotorLoadPanel::updateMotorHealth()
       issues.isEmpty() ? QStringLiteral("color:#92400e;") :
         QStringLiteral("color:#b91c1c;background:#fee2e2;padding:5px;font-weight:bold;"));
     if (arm == 0 && rearm_buttons_[0]) {
+      const bool left_paused = !last_pause_text_[0].isEmpty();
+      const bool right_paused = !last_pause_text_[1].isEmpty();
+      const bool any_paused = left_paused || right_paused;
       const bool transport_blocked = pause_transport_failed_[0] || pause_transport_failed_[1];
-      const bool any_paused = !last_pause_text_[0].isEmpty() || !last_pause_text_[1].isEmpty();
-      const bool service_ready = (recover_clients_[0] && recover_clients_[0]->service_is_ready()) ||
-        (recover_clients_[1] && recover_clients_[1]->service_is_ready());
-      rearm_buttons_[0]->setEnabled(!rearm_pending_[0] && !rearm_pending_[1] &&
-        any_paused && !transport_blocked && service_ready);
+      const bool hw_rearming = pause_hw_rearming_[0] || pause_hw_rearming_[1];
+      const bool busy = rearm_pending_[0] || rearm_pending_[1] || hw_rearming;
+      const bool left_ready_srv = recover_clients_[0] && recover_clients_[0]->service_is_ready();
+      const bool right_ready_srv = recover_clients_[1] && recover_clients_[1]->service_is_ready();
+      const bool service_ready =
+        (left_paused && left_ready_srv) || (right_paused && right_ready_srv) ||
+        (!any_paused && (left_ready_srv || right_ready_srv));
+      rearm_buttons_[0]->setEnabled(!busy && any_paused && !transport_blocked && service_ready);
       if (transport_blocked && any_paused) {
         const QString txt = trUi("CAN发送失败，请重启控制栈", "CAN TX Failed — Restart Control Stack");
         if (rearm_buttons_[0]->text() != txt) {
@@ -1433,14 +1504,19 @@ void MotorLoadPanel::updateMotorHealth()
           "检测到 CAN 发送失败锁存，硬件禁止在线重新布防；请检查 CAN 通道并重启控制栈",
           "CAN TX failure latched; online rearm prohibited. Check CAN interface and restart stack."));
       } else {
-        const QString next_rearm_text = (rearm_pending_[0] || rearm_pending_[1])
-          ? trUi("恢复控制中", "Rearming...") : trUi("恢复双臂控制", "Rearm Both Arms");
+        QString idle_label = trUi("恢复双臂控制", "Rearm Both Arms");
+        if (left_paused && !right_paused) {
+          idle_label = trUi("恢复左臂控制", "Rearm Left Arm");
+        } else if (!left_paused && right_paused) {
+          idle_label = trUi("恢复右臂控制", "Rearm Right Arm");
+        }
+        const QString next_rearm_text = busy ? trUi("恢复控制中…", "Rearming…") : idle_label;
         if (rearm_buttons_[0]->text() != next_rearm_text) {
           rearm_buttons_[0]->setText(next_rearm_text);
         }
         rearm_buttons_[0]->setToolTip(trUi(
-          "确认故障已排除且双臂反馈正常后，重新激活故障暂停的运动控制器",
-          "Reactivate paused motion controllers after faults are cleared and feedback is healthy"));
+          "同暂停组单次人工确认只发一次 REARM_CONTROL：核验双臂反馈后 STRICT 激活运动控制器并复核接口归属",
+          "Sends a single REARM_CONTROL per pause group: verifies feedback, STRICT-activates controllers, and validates interfaces"));
       }
     }
   }
@@ -1555,24 +1631,47 @@ void MotorLoadPanel::rearmControl(bool left)
       "QLabel { color: #991b1b; background: #fee2e2; padding: 6px; border-radius: 4px; }"));
     return;
   }
-  if (rearm_pending_[0] || rearm_pending_[1]) {
+  if (rearm_pending_[0] || rearm_pending_[1] || pause_hw_rearming_[0] || pause_hw_rearming_[1]) {
     return;
   }
 
+  const bool left_paused = !last_pause_text_[0].isEmpty();
+  const bool right_paused = !last_pause_text_[1].isEmpty();
+  const bool left_ready = recover_clients_[0] && recover_clients_[0]->service_is_ready();
+  const bool right_ready = recover_clients_[1] && recover_clients_[1]->service_is_ready();
+
+  // Deduplicate by pause group: within a shared pause group (same process/namespace),
+  // send REARM_CONTROL ONLY ONCE to a single ready service so both arms never race
+  // on SwitchController. Distinct groups (different non-empty group_id) are handled separately.
   std::vector<std::size_t> target_arms;
-  if (left) {
-    // "恢复双臂控制": send REARM_CONTROL to BOTH arms (arm=0 and arm=1) when ready!
-    for (std::size_t a : {std::size_t{0}, std::size_t{1}}) {
-      if (recover_clients_[a] && recover_clients_[a]->service_is_ready()) {
-        target_arms.push_back(a);
+  if (left_paused && right_paused) {
+    const bool distinct_groups =
+      !pause_group_id_[0].isEmpty() && !pause_group_id_[1].isEmpty() &&
+      pause_group_id_[0] != pause_group_id_[1];
+    if (distinct_groups) {
+      if (left_ready) target_arms.push_back(0);
+      if (right_ready) target_arms.push_back(1);
+    } else {
+      const std::size_t primary = left ? 0 : 1;
+      const std::size_t secondary = left ? 1 : 0;
+      if (recover_clients_[primary] && recover_clients_[primary]->service_is_ready()) {
+        target_arms.push_back(primary);
+      } else if (recover_clients_[secondary] && recover_clients_[secondary]->service_is_ready()) {
+        target_arms.push_back(secondary);
       }
     }
+  } else if (left_paused) {
+    if (left_ready) target_arms.push_back(0);
+  } else if (right_paused) {
+    if (right_ready) target_arms.push_back(1);
   } else {
-    for (std::size_t a : {std::size_t{1}, std::size_t{0}}) {
-      if (recover_clients_[a] && recover_clients_[a]->service_is_ready()) {
-        target_arms.push_back(a);
-        break;
-      }
+    // Fallback if triggered programmatically without a cached pause label: single service only.
+    const std::size_t primary = left ? 0 : 1;
+    const std::size_t secondary = left ? 1 : 0;
+    if (recover_clients_[primary] && recover_clients_[primary]->service_is_ready()) {
+      target_arms.push_back(primary);
+    } else if (recover_clients_[secondary] && recover_clients_[secondary]->service_is_ready()) {
+      target_arms.push_back(secondary);
     }
   }
 
@@ -1593,21 +1692,23 @@ void MotorLoadPanel::rearmControl(bool left)
     rearm_started_[a] = now;
   }
   rearm_buttons_[0]->setEnabled(false);
-  rearm_buttons_[0]->setText(trUi("恢复控制中", "Rearming..."));
+  rearm_buttons_[0]->setText(trUi("恢复控制中…", "Rearming…"));
   transient_status_until_ = now + std::chrono::seconds(5);
   const QString target_desc = target_arms.size() == 2
-    ? trUi("左右双臂", "both arms")
-    : (target_arms.front() == 0 ? trUi("左臂", "left arm") : trUi("右臂", "right arm"));
+    ? trUi("两个独立暂停组", "two independent pause groups")
+    : (target_arms.front() == 0 ? trUi("左臂服务（整组）", "left service (group)")
+                                : trUi("右臂服务（整组）", "right service (group)"));
   setTextIfChanged(
     status_label_,
-    trUi("正在通过%1服务重新布防控制…", "Rearming control via %1 service…").arg(target_desc));
+    trUi("正在通过%1重新布防并核验控制器…", "Rearming & verifying controllers via %1…").arg(target_desc));
   setStyleSheetIfChanged(status_label_, QStringLiteral(
-    "QLabel { color: #374151; background: #f3f4f6; padding: 6px; border-radius: 4px; }"));
+    "QLabel { color: #1d4ed8; background: #dbeafe; padding: 6px; border-radius: 4px; }"));
 
   struct RearmBatch
   {
     int remaining{0};
     bool all_ok{true};
+    bool any_verified{false};
     QStringList messages;
   };
   auto batch = std::make_shared<RearmBatch>();
@@ -1628,17 +1729,26 @@ void MotorLoadPanel::rearmControl(bool left)
         }
         const auto response = future.get();
         batch->all_ok = batch->all_ok && response->success;
+        batch->any_verified = batch->any_verified || response->verified;
         batch->messages << guard->trUi("%1：%2", "%1: %2")
           .arg(arm == 0 ? guard->trUi("左臂", "Left") : guard->trUi("右臂", "Right"),
                QString::fromStdString(response->message));
         if (--batch->remaining > 0) {
           return;
         }
-        guard->transient_status_until_ = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+        guard->transient_status_until_ = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         setTextIfChanged(guard->status_label_, batch->messages.join(QStringLiteral(" | ")));
-        setStyleSheetIfChanged(guard->status_label_, batch->all_ok ?
-          QStringLiteral("QLabel { color: #166534; background: #dcfce7; padding: 6px; border-radius: 4px; }") :
-          QStringLiteral("QLabel { color: #991b1b; background: #fee2e2; padding: 6px; border-radius: 4px; }"));
+        if (!batch->all_ok) {
+          setStyleSheetIfChanged(guard->status_label_,
+            QStringLiteral("QLabel { color: #991b1b; background: #fee2e2; padding: 6px; border-radius: 4px; }"));
+        } else if (batch->any_verified) {
+          setStyleSheetIfChanged(guard->status_label_,
+            QStringLiteral("QLabel { color: #166534; background: #dcfce7; padding: 6px; border-radius: 4px; }"));
+        } else {
+          setStyleSheetIfChanged(guard->status_label_,
+            QStringLiteral("QLabel { color: #92400e; background: #fef3c7; padding: 6px; border-radius: 4px; }"));
+        }
+        guard->queryControllerOccupancy();
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
           std::chrono::steady_clock::now() - guard->rearm_batch_started_).count();
         const int delay = std::max(0, 600 - static_cast<int>(elapsed));
@@ -1651,6 +1761,95 @@ void MotorLoadPanel::rearmControl(bool left)
           guard->updateMotorHealth();
         });
       });
+  }
+}
+
+void MotorLoadPanel::queryControllerOccupancy()
+{
+  if (!list_controllers_client_ || list_controllers_in_flight_ ||
+      !list_controllers_client_->service_is_ready())
+  {
+    return;
+  }
+  list_controllers_in_flight_ = true;
+  last_controller_poll_ = std::chrono::steady_clock::now();
+  QPointer<MotorLoadPanel> guard(this);
+  auto req = std::make_shared<controller_manager_msgs::srv::ListControllers::Request>();
+  list_controllers_client_->async_send_request(
+    req,
+    [guard](rclcpp::Client<controller_manager_msgs::srv::ListControllers>::SharedFuture future) {
+      if (!guard) {
+        return;
+      }
+      guard->list_controllers_in_flight_ = false;
+      const auto resp = future.get();
+      if (!resp) {
+        return;
+      }
+      guard->active_arm_controllers_[0].clear();
+      guard->active_arm_controllers_[1].clear();
+      for (const auto & ctrl : resp->controller) {
+        if (ctrl.state != "active") {
+          continue;
+        }
+        bool owns_left = false;
+        bool owns_right = false;
+        for (const auto & iface : ctrl.claimed_interfaces) {
+          if (iface.find("openarmx_left_joint") == 0) {
+            owns_left = true;
+          } else if (iface.find("openarmx_right_joint") == 0) {
+            owns_right = true;
+          }
+        }
+        if (owns_left) {
+          guard->active_arm_controllers_[0] << QString::fromStdString(ctrl.name);
+        }
+        if (owns_right) {
+          guard->active_arm_controllers_[1] << QString::fromStdString(ctrl.name);
+        }
+      }
+      guard->last_controller_response_ = std::chrono::steady_clock::now();
+      guard->updateControllerStatusLabels();
+    });
+}
+
+void MotorLoadPanel::updateControllerStatusLabels()
+{
+  const auto now = std::chrono::steady_clock::now();
+  const bool fresh = last_controller_response_ != std::chrono::steady_clock::time_point{} &&
+    std::chrono::duration<double>(now - last_controller_response_).count() < 3.5;
+  for (std::size_t arm = 0; arm < kArmCount; ++arm) {
+    auto * label = controller_status_labels_[arm];
+    if (!label) {
+      continue;
+    }
+    if (!fresh) {
+      setTextIfChanged(
+        label,
+        trUi("控制器占用：未连接 controller_manager", "Controller occupancy: controller_manager unavailable"));
+      setStyleSheetIfChanged(label, QStringLiteral("color: #6b7280;"));
+      continue;
+    }
+    const auto & active = active_arm_controllers_[arm];
+    if (active.isEmpty()) {
+      setTextIfChanged(
+        label,
+        trUi("控制器占用：无活动运动控制器（inactive）", "Controller occupancy: none active (inactive)"));
+      setStyleSheetIfChanged(label, QStringLiteral("color: #92400e;font-weight:bold;"));
+    } else if (active.size() == 1) {
+      setTextIfChanged(
+        label,
+        trUi("控制器占用：%1（active）", "Controller occupancy: %1 (active)").arg(active.front()));
+      setStyleSheetIfChanged(label, QStringLiteral("color: #166534;"));
+    } else {
+      setTextIfChanged(
+        label,
+        trUi("控制器冲突（多重占用）：%1", "Controller conflict (multiple active): %1")
+          .arg(active.join(QStringLiteral(", "))));
+      setStyleSheetIfChanged(
+        label,
+        QStringLiteral("color: #991b1b;background:#fee2e2;padding:3px;font-weight:bold;"));
+    }
   }
 }
 
@@ -1766,20 +1965,28 @@ void MotorLoadPanel::refreshStatus()
         client->prune_pending_requests();
       }
     }
-    transient_status_until_ = now + std::chrono::seconds(4);
+    transient_status_until_ = now + std::chrono::seconds(5);
     setTextIfChanged(
       status_label_,
-      trUi("恢复双臂控制请求超时（5s），请检查硬件服务连接",
-           "Rearm request timed out (5s); check hardware service"));
+      trUi("恢复控制请求超时（5s），正在复查控制器与锁存状态…",
+           "Rearm request timed out (5s); checking controller & latch state…"));
     setStyleSheetIfChanged(
       status_label_,
       QStringLiteral("QLabel { color: #991b1b; background: #fee2e2; padding: 6px; border-radius: 4px; }"));
+    queryControllerOccupancy();
+  }
+
+  if (last_controller_poll_ == std::chrono::steady_clock::time_point{} ||
+      now - last_controller_poll_ >= std::chrono::seconds(1))
+  {
+    queryControllerOccupancy();
   }
 
   updateBars();
   updateSourceStatus();
   health_dirty_ = false;
   updateMotorHealth();
+  updateControllerStatusLabels();
   updateGuardStatus();
 
   const bool joint_fresh = last_joint_state_ != std::chrono::steady_clock::time_point{} &&

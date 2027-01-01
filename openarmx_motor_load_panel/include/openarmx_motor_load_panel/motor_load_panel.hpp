@@ -21,6 +21,7 @@
 #include <sensor_msgs/msg/joint_state.hpp>
 #include <std_msgs/msg/float64_multi_array.hpp>
 #include <std_msgs/msg/string.hpp>
+#include <controller_manager_msgs/srv/list_controllers.hpp>
 #include <openarmx_interfaces/msg/torque_guard_status.hpp>
 #include <openarmx_interfaces/srv/recover_motor.hpp>
 
@@ -94,17 +95,30 @@ private:
   void updateMotorHealth();
   void updateBars();
   void updateGuardStatus();
+  void queryControllerOccupancy();
+  void updateControllerStatusLabels();
   void updateValueLabelStyle(std::size_t idx);
   void scheduleCoalescedHealthUpdate();
   std::array<QLabel*,2> guard_labels_{};
   std::array<QLabel*,2> pause_labels_{};
+  std::array<QLabel*,2> controller_status_labels_{};
   std::array<QString,2> last_pause_text_{};
   std::array<QString,2> pause_first_cause_{};
+  std::array<QString,2> pause_group_id_{};
+  std::array<uint64_t,2> pause_fault_epoch_{};
+  std::array<bool,2> pause_hw_rearming_{};
+  std::array<bool,2> pause_group_ready_{};
+  std::array<QString,2> pause_restore_target_{};
   std::array<int,2> pause_fault_joint_{{-1, -1}};
   std::array<bool,2> pause_has_inhibited_field_{};
   std::array<std::array<bool,8>,2> pause_inhibited_{};
   std::array<bool,2> pause_transport_failed_{};
   std::array<bool,16> recovered_in_pause_{};
+  rclcpp::Client<controller_manager_msgs::srv::ListControllers>::SharedPtr list_controllers_client_;
+  bool list_controllers_in_flight_{false};
+  std::chrono::steady_clock::time_point last_controller_poll_{};
+  std::chrono::steady_clock::time_point last_controller_response_{};
+  std::array<QStringList, 2> active_arm_controllers_{};
   std::array<openarmx_interfaces::msg::TorqueGuardStatus,2> guard_status_;
   std::array<bool,2> guard_invalid_{};
   std::array<std::chrono::steady_clock::time_point,2> last_guard_{};
